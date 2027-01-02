@@ -2331,6 +2331,7 @@ def test_page_notices_stand_below_an_open_search_and_the_rooms_news_waits_under_
     try:
         news = page.locator(f'{STACK} .toast').filter(has_text='Some saved history could not be loaded.')
         news.wait_for()
+        assert page.locator('#page-chat > .chat-page-note').count() == 0, 'no second warning under the bar'
         for _ in range(2):  # twice: the app may re-apply its language's direction once
             page.evaluate('dir => { document.documentElement.dir = dir; }', direction)
             settle(page)

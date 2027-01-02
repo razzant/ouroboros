@@ -185,19 +185,34 @@ def test_a_long_press_lifts_the_row_over_the_dimmed_feed_until_its_menu_closes(c
     facts = {'theme': page.evaluate('document.documentElement.dataset.theme')}
     try:
         row = page.evaluate(ROW, ASSISTANT)
-        # A pixel of the feed beside the row, and one of the header.
+        # The compact status leaves the old probe (and outside tap) on the glass between controls.
+        # Measure the title capsule itself in its upper band, clear of lettering and rounded ends.
         beside = (8, round(row['y'] + row['h'] / 2))
-        header = (195, 12)
+        glass = (195, 12)
+        probes = """([x, y]) => {
+            const bar = document.querySelector('#page-chat .chat-page-header');
+            const title = bar.querySelector('.app-page-title-row');
+            const box = title.getBoundingClientRect();
+            const point = [Math.round(box.left + box.width / 2), Math.round(box.top + 6)];
+            const hit = document.elementFromPoint(x, y);
+            return {point, title: box.toJSON(), capsule: title.contains(document.elementFromPoint(...point)),
+                gap: bar.contains(hit) && !hit.closest('button, a, [role="button"], .app-page-title-row'),
+                tint: bar.querySelector('.room-edge[data-edge="tint"]').getBoundingClientRect().toJSON()};
+        }"""
+        facts['before'] = page.evaluate(probes, glass)
+        header = facts['before']['point']
         rest = page.screenshot()
         finger.send('touchStart', row['x'] + row['w'] / 2, row['y'] + min(row['h'] / 2, 30))
         page.wait_for_timeout(250)
         facts['hold'] = page.evaluate(ROW, ASSISTANT)
         page.wait_for_timeout(500)
         facts['lift'] = page.evaluate(ROW, ASSISTANT)
+        facts['during'] = page.evaluate(probes, glass)
         lifted = page.screenshot()
         page.screenshot(path=str(tmp_path / 'row-lift.png'))
         facts['beside'] = [luminance(rest, *beside), luminance(lifted, *beside)]
         facts['header'] = [luminance(rest, *header), luminance(lifted, *header)]
+        facts['glass'] = [luminance(rest, *glass), luminance(lifted, *glass)]
         finger.send('touchEnd')
         page.wait_for_timeout(200)
         facts['after_up'] = page.evaluate(ROW, ASSISTANT)
@@ -206,7 +221,8 @@ def test_a_long_press_lifts_the_row_over_the_dimmed_feed_until_its_menu_closes(c
         page.evaluate("() => document.getElementById('chat-messages').dispatchEvent(new Event('scroll'))")
         page.wait_for_timeout(50)
         facts['reflowed'] = page.evaluate(ROW, ASSISTANT)
-        finger.send('touchStart', *header)
+        assert facts['during']['gap'], facts
+        finger.send('touchStart', *glass)
         finger.send('touchEnd')
         page.wait_for_timeout(80)
         facts['closing'] = page.evaluate(ROW, ASSISTANT)
@@ -222,6 +238,7 @@ def test_a_long_press_lifts_the_row_over_the_dimmed_feed_until_its_menu_closes(c
     assert lift['press'] == 'lift' and 'reply' in lift['menu'], facts
     assert lift['transform'].startswith('matrix(1.01'), ('the row lifts', facts)
     assert facts['theme'] == theme, facts
+    assert facts['before'] == facts['during'] and facts['before']['capsule'], facts
     assert facts['beside'][1] < facts['beside'][0] * 0.85, ('the feed around it dims', facts)
     # The header stays bright while the feed dims. The bar's translucent glass over the feed's edge shows a little of the
     # dimmed feed behind it (the edge ends at the capsules, #4389), so the rule is relative: the header moves by a few
@@ -229,6 +246,19 @@ def test_a_long_press_lifts_the_row_over_the_dimmed_feed_until_its_menu_closes(c
     header_change = abs(facts['header'][1] - facts['header'][0])
     feed_change = facts['beside'][0] - facts['beside'][1]
     assert header_change < 6 and header_change < feed_change / 2, ('the header stays bright', header_change, feed_change, facts)
+    glass_drop = facts['glass'][0] - facts['glass'][1]
+    assert abs(glass_drop) < feed_change / 2, facts
+    if theme == 'dark':
+        assert abs(glass_drop) < 6, facts
+    else:
+        # DESIGN, A room's edges: 72% tint fades with smoothstep over the capsule height.
+        # At the gap the white feed darkens by ~57 levels (24% scrim), without the row's own shadow.
+        top = facts['before']['title']['top']
+        end = facts['before']['tint']['bottom']
+        assert top < glass[1] < end, facts
+        t = (glass[1] + 0.5 - top) / (end - top)
+        expected = 57 * (1 - 0.72 * (1 - t * t * (3 - 2 * t)))
+        assert abs(glass_drop - expected) < 2, ('only the feed behind the glass dims', expected, facts)
     assert facts['after_up']['press'] == 'lift' and facts['after_up']['menu'], ('lifted while the menu is open', facts)
     assert facts['reflowed']['menu'] == facts['after_up']['menu'], ('the feed scrolling under the lifted row keeps its menu', facts)
     # The press is the row's: the browser selects no word under it (iOS would also open its own edit menu over ours).

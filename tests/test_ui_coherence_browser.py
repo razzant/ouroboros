@@ -39,6 +39,22 @@ def hit_box(locator):
     }""")
 
 
+def history_page(messages):
+    """A complete recent history page with nothing older (web/modules/chat_history.js `land`)."""
+    end = len(messages)
+    return {
+        "profile_scope": setup_browser.PREVIEW_SCOPE,
+        "messages": messages,
+        "progress": [],
+        "has_more": False,
+        "next_cursor": None,
+        "page_cursor": "recent",
+        "window": {"complete": True, "truncated_by": []},
+        "coverage": {"v": 1, "view": "recent", "upper": {"chat": end, "progress": 0},
+                     "spans": {"chat": {"from": 0, "to": end, "chain": "recent", "gaps": []}, "progress": None}},
+    }
+
+
 @pytest.mark.parametrize("width", [390, 1440])
 def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_gap(subscription_ui, width):
     ui = subscription_ui
@@ -60,7 +76,7 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
     rows.extend({"role": "assistant", "text": f"Reading line {i}. " + "Useful content continues below the header. " * 6,
                  "ts": f"2026-09-09T00:01:{i:02}Z"} for i in range(12))
     page.route("**/api/chat/history*", lambda route: route.fulfill(
-        content_type="application/json", body=json.dumps({"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": rows, "progress": []})))
+        content_type="application/json", body=json.dumps(history_page(rows))))
     open_app(ui)
     page.wait_for_selector(".system-message-actions")
     actions = page.locator("#chat-messages .system-message-actions")
@@ -104,8 +120,7 @@ def test_chat_header_decoration_does_not_clip_its_shade_and_system_actions_keep_
 
     pieces = two_steps_under_a_tint(paint)
     # The edge ends at the capsules' lower side, inside the bar, on every layout, the desk included; it is full above
-    # them and clears through their band, the deep step over its upper half. Nothing hangs under the bar: a failed
-    # history read is the page's notice.
+    # them and clears through their band, the deep step over its upper half. Nothing hangs under the bar.
     top, capsules = header.evaluate("""el => { const b = [...el.querySelectorAll('.app-page-actions button')]
         .filter(n => n.getClientRects().length).map(n => n.getBoundingClientRect());
         return [Math.min(...b.map(r => r.top)), Math.max(...b.map(r => r.bottom))]; }""")
@@ -231,7 +246,7 @@ def test_a_wide_room_reads_in_one_column_and_a_narrow_one_keeps_its_inset(reques
     page = ui["page"]
     page.set_viewport_size({"width": 1800, "height": 900})
     page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
-        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+        history_page(COLUMN_ROWS))))
     # A host still starting: the room's status capsule opens its list (the sentence of what runs) on a wide bar too.
     page.route("**/api/state", lambda route: route.fulfill(json={
         "supervisor_ready": False, "active_chat_activities": [], "projects": []}))
@@ -302,7 +317,7 @@ def test_a_project_room_reads_in_its_own_column_and_its_search_keeps_to_it(reque
     page = ui["page"]
     page.set_viewport_size({"width": 1800, "height": 900})
     page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
-        {"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": COLUMN_ROWS, "progress": []})))
+        history_page(COLUMN_ROWS))))
     page.route("**/api/projects?id=*", lambda route: answer_projects(
         route, [{"id": "column", "name": "A project", "chat_id": 101, "lifecycle": "active"}]))
     open_app(ui)
@@ -420,8 +435,8 @@ def test_scroll_fade_tracks_edges_late_content_and_stops_after_disposal(subscrip
 def test_photo_menu_escapes_gallery_crop_downloads_and_cleans_up(subscription_ui, height):
     page = subscription_ui["page"]
     page.set_viewport_size({"width": 390, "height": height})
-    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps({
-        "profile_scope": setup_browser.PREVIEW_SCOPE, "messages": [{"role": "assistant", "text": "Photo fixture is ready", "ts": "2026-09-09T00:00:00Z"}]})))
+    page.route("**/api/chat/history*", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
+        history_page([{"role": "assistant", "text": "Photo fixture is ready", "ts": "2026-09-09T00:00:00Z"}]))))
     open_app(subscription_ui)
     page.get_by_text("Photo fixture is ready", exact=True).wait_for()
     # Actual media renderer, gallery grouping, menu and CSS. Callbacks only bind it
@@ -451,6 +466,9 @@ def test_photo_menu_escapes_gallery_crop_downloads_and_cleans_up(subscription_ui
                 scroll:document.querySelector('#chat-messages').scrollTop,
                 active:document.activeElement?.outerHTML.slice(0,100),time:performance.now()}),true);
     }""")
+    notices = page.locator(".toast-stack .toast").all_inner_texts()
+    assert not notices, ("unexpected notices before opening the photo menu", notices)
+    assert not page.locator("#chat-messages .chat-load-older.has-gaps").count()
     trigger.click()
     menu = page.locator('body > .chat-photo-menu[role="menu"]:not([inert])')
     setup_browser.capture(page, f"shell-photo-open-{height}")
@@ -930,8 +948,7 @@ def test_question_mirrors_full_form_settle_and_reload(subscription_ui, width, he
             # Later Main reading below the questions, so a removal can happen above the reader.
             rows += [{'role': 'assistant', 'text': f'Later Main note {i}. ' + 'Reading continues below the questions. ' * 4,
                       'ts': f'2026-09-16T00:1{i}:00Z'} for i in range(8)]
-        route.fulfill(json={'profile_scope': setup_browser.PREVIEW_SCOPE, 'messages': rows, 'progress': [],
-                            'has_more': False, 'page_cursor': 'recent'})
+        route.fulfill(json=history_page(rows))
     page.route('**/api/chat/history*', history)
     open_app(ui)
     mirrors = page.locator('#chat-messages .chat-bubble.project-question')
@@ -1238,7 +1255,7 @@ def test_main_waiting_pill_reaches_each_target_and_one_tap_close(subscription_ui
                 for i in range(8)] + [question] + [
                 {'role': 'assistant', 'text': f'Later Main note {i}. ' + 'Reading continues below the question. ' * 6,
                  'ts': f'2026-09-16T01:{i:02d}:00Z'} for i in range(14)]
-        route.fulfill(json={'profile_scope': setup_browser.PREVIEW_SCOPE, 'messages': rows if main else [], 'progress': []})
+        route.fulfill(json=history_page(rows if main else []))
     page.route('**/api/chat/history*', history)
 
     def decide(route):
