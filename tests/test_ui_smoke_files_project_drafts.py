@@ -1981,14 +1981,36 @@ def test_a_filled_filter_clears_with_one_press_on_its_clear(files_ui):
     _files_gateway(page)
     page.goto(ui["url"] + "/")
     page.wait_for_selector("#page-chat")
-    page.click('[data-nav-page="files"]')
+    # WebKit can see the entries before the opening window accepts focus.
+    open_nav(page, "files")
     page.wait_for_selector("#page-files.active .files-entry")
     whole = page.evaluate(SHOWN_ROWS)
-    page.locator("#files-search").fill("sample")
-    page.wait_for_function(f"() => ({SHOWN_ROWS})() < {whole}")
-    assert press_native_clear(page, "#files-search") is not None, "the filled filter's own clear empties it"
+    original = page.evaluate(LISTED)
+    assert whole == len(original) == 8 and "sample.txt" in original, original
+    field = page.locator("#files-search")
+
+    def filter_to_sample():
+        field.fill("sample")
+        seen = page.evaluate(FILTER_STATE)
+        assert seen["value"] == "sample" and seen["focus"] == "files-search", seen
+        page.wait_for_function(f"() => ({SHOWN_ROWS})() === 1")
+        assert page.evaluate(LISTED) == ["sample.txt"]
+        assert page.locator('#files-list .files-entry[data-path="sample.txt"]').is_visible()
+
+    # Locate this engine's native ×, then exercise it once on a freshly filled field.
+    filter_to_sample()
+    inset = press_native_clear(page, "#files-search")
+    assert inset is not None, "the filled filter's own clear empties it"
     page.wait_for_function(f"() => ({SHOWN_ROWS})() === {whole}")
+    filter_to_sample()
+    box = field.bounding_box()
+    page.mouse.click(box["x"] + box["width"] - inset, box["y"] + box["height"] / 2)
+    assert field.input_value() == ""
+    page.wait_for_function(f"() => ({SHOWN_ROWS})() === {whole}")
+    assert page.evaluate(LISTED) == original
+    close_place(page)  # The window covers the sidebar until it closes.
     page.locator("#primary-sidebar .nav-find-input").fill("no such project")
+    assert page.locator("#primary-sidebar .nav-find-input").input_value() == "no such project"
     assert press_native_clear(page, "#primary-sidebar .nav-find-input") is None, "Find a project's × is its own"
     assert page.locator("#primary-sidebar .nav-find-clear").is_visible()
 
