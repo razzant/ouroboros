@@ -151,12 +151,72 @@ def test_pending_hold_projection_uses_stop_and_project_hold_owners(tmp_path):
     _write(tmp_path, snapshot)
     fact = _queue_context_fact({"budget_drive_root": str(tmp_path)})
     assert (fact["pending_paused_or_held_count"], fact["pending_paused_or_held_status"]) == (3, "observed")
+    assert fact["pending_without_reported_hold_or_sleep"] == {"rows": 1, "known_queued_at": 0, "earliest_queued_at": None}
+
+
+def test_pending_stamp_excludes_the_union_of_holds_and_sleep_not_a_reported_lane_wait(tmp_path):
+    helper = {"delegation_role": "subagent"}
+    sleep = {"_budget_pause": {"reason": "sleep"}}
+    lane = {"lane": "folder", "task_id": "private-holder", "folder": "private-path"}
+    rows = [
+        {"queued_at": 1, "task": {**helper, "_presence_turn": True}, "lane_wait": lane},
+        {"queued_at": 2, "task": {**helper, **sleep, "_owner_hold": {"reason": "owner"}}},
+        {"queued_at": 3, "task": sleep},
+        {"queued_at": 4, "task": {"_project_admission_restore_hold": {"reason": "restore"}}},
+        {"queued_at": 61.5, "task": helper},
+        {"queued_at": "1970-01-01T01:01:00+01:00", "task": {}, "lane_wait": lane},
+        {"queued_at": None, "task": {"queued_at": 5}},
+        {"queued_at": "private-bad-stamp", "task": {}},
+        {"queued_at": True, "task": {}},
+        {"queued_at": 1e99, "task": {}},
+    ]
+    _write(tmp_path, {**_snapshot(), "pending": rows})
+    fact = _queue_context_fact({"budget_drive_root": str(tmp_path)})
+    assert (fact["pending_count"], fact["pending_subagent_count"], fact["pending_reported_folder_wait_count"]) == (9, 2, 1)
+    assert (fact["pending_paused_or_held_count"], fact["pending_sleeping_count"]) == (2, 2)
+    assert fact["pending_without_reported_hold_or_sleep"] == {
+        "rows": 6, "known_queued_at": 2, "earliest_queued_at": "1970-01-01T00:01:00+00:00"}
+    assert "private-" not in json.dumps({k: v for k, v in fact.items() if k.startswith("pending")})
+
+
+def test_empty_and_legacy_lanes_do_not_create_wait_evidence(tmp_path):
+    task = {"budget_drive_root": str(tmp_path)}
+    _write(tmp_path, {**_snapshot(), "running": []})
+    fact = _queue_context_fact(task)
+    assert fact["pending_count"] == fact["running_count"] == 0
+    assert "running_pulse" not in fact and "pending_subagent_count" not in fact
+    _write(tmp_path, {"pending": [{"id": "legacy", "queued_at": 10}]})
+    fact = _queue_context_fact(task)
+    assert fact["running_count"] is None and fact["pending_paused_or_held_status"] == "unknown"
+    assert "pending_without_reported_hold_or_sleep" not in fact
+
+
+def test_running_pulse_needs_a_dated_matching_certificate_that_reports_waits(tmp_path):
+    path = _write(tmp_path, _snapshot()).with_name("queue.alive")
+    certificate = json.loads(path.read_text(encoding="utf-8"))
+    task = {"budget_drive_root": str(tmp_path)}
+    assert _queue_context_fact(task)["running_pulse"] is None  # publisher predates row_waits
+    for fields in ({"generation": "other"}, {"ts": "invalid"}, {"row_waits": {"child": {}}}, {}):
+        path.write_text(json.dumps({**certificate, "row_waits": {}, **fields}), encoding="utf-8")
+        pulse = _queue_context_fact(task)["running_pulse"]
+        if fields:
+            assert pulse is None
+        else:
+            assert pulse['rows_with_markers'] == 0 and 'queue.alive' in pulse['source']
 
 
 def test_runtime_renderer_exposes_dated_queue_without_live_claim(tmp_path, monkeypatch):
     from ouroboros import context
 
-    _write(tmp_path, _snapshot(60))
+    snapshot = _snapshot(60)
+    states = ["active_call", "new_attempt", "connection_wait", "consent_wait", "private-unknown", None, "active_call"]
+    snapshot["running"] = [{"id": f"private-{i}", "task": {"_presence_turn": i == 6}} for i in range(len(states))]
+    path = _write(tmp_path, snapshot).with_name("queue.alive")
+    certificate = json.loads(path.read_text(encoding="utf-8"))
+    waits = {row["id"]: {"model_request": {"state": state, "cause": "private-cause"} if state else {},
+                         "awaits": ["private-a", "private-b"] if i in (0, 5, 6) else []}
+             for i, (row, state) in enumerate(zip(snapshot["running"], states))}
+    path.write_text(json.dumps({**certificate, "row_waits": waits}), encoding="utf-8")
     monkeypatch.setattr(context, "_runtime_budget_info", lambda *a: {})
     monkeypatch.setattr(context, "_delegation_capability_fact", lambda: None)
     monkeypatch.setattr(context, "official_update_projection", lambda *_: {})
@@ -164,7 +224,12 @@ def test_runtime_renderer_exposes_dated_queue_without_live_claim(tmp_path, monke
     rendered = context.build_runtime_section(env, {"budget_drive_root": str(tmp_path)})
     queue = json.loads(rendered.split("\n\n", 1)[1])["queue"]
     assert queue["freshness"] == "stale" and queue["age_sec"] == 60
-    assert queue["running_count"] == 1 and queue["free_worker_slots"] == 1
+    assert queue["running_count"] == 6 and queue["free_worker_slots"] == 1
+    pulse = queue["running_pulse"]
+    assert pulse["rows_with_markers"] == 6 and pulse["in_slot_task_wait"] == 2
+    assert pulse["model_request"] == {"active_call": 1, "new_attempt": 1, "connection_wait": 1, "consent_wait": 1,
+                                      "unknown": 1}
+    assert "private-" not in json.dumps(pulse)
     assert "live worker/queue load" not in rendered
 
 

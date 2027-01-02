@@ -164,7 +164,10 @@ def test_memory_facts_appear_once_while_visible_then_after_rebuild_or_change(mon
     ctx.messages.append(bound_host_row(lm.CONTEXT_FACTS_NAME, first))
     changed = replace(snap, marks=tuple(marks(1)))
     ctx.context_fit_plan = replace(p, core=replace(p.core, memory_view=canonical_view(changed)))
-    assert "; marks in view 1" in lm.context_facts_line(ctx, money={}, measured=False, subagents_fact="")
+    changed_line = lm.context_facts_line(ctx, money={}, measured=False, subagents_fact="")
+    assert "; marks in view 1" in changed_line
+    # A → B → A: the first row is still visible, but B must not remain the latest reading.
+    assert memory_facts(p, "max", [*ctx.messages, bound_host_row(lm.CONTEXT_FACTS_NAME, changed_line)]) == memory
     # A matching ordinary message cannot suppress the host's facts.
     ctx.messages = [{k: v for k, v in ctx.messages[-1].items() if k != HOST_CONTEXT_KIND_KEY}]
     assert memory_facts(p, "max", ctx.messages) == memory

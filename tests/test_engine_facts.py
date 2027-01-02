@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ouroboros.engine_facts import engine_pool_line
+from ouroboros.route_choice import live_route_scope
 
 
 def _forbid_daemon(monkeypatch):
@@ -26,26 +27,14 @@ def _iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
 
-def _seed(root, monkeypatch):
-    monkeypatch.setattr("ouroboros.model_slots._main_model", lambda: "claudexor::codex=primary")
+def _seed(root):
     base = int(time.time())
     from ouroboros import usage_store
 
     with usage_store.hold(root) as txn:
-        txn.conn.execute(
-            "INSERT INTO summaries (scope, key, rows, settled, confirmed, estimated, reserved, unresolved, "
-            "accounted_num, attempt_counts, unknown_unmetered, priced_rows, tracked_nonfinal_rows, "
-            "accounting_open_rows, non_final_rows, subscription_sessions, subscription_windows, processing, "
-            "prompt_tokens, prompt_tokens_present, completion_tokens, completion_tokens_present, "
-            "cached_tokens, cached_tokens_present, cache_write_tokens, cache_write_tokens_present, "
-            "physical_calls, prompt_cache_ttls, caps) VALUES "
-            "('category', ?, 1, '0','0','0','0','0', 0, '{}', 0,0,0,0,0, 0, '{}', '{}', "
-            "0,0,0,0,0,0,0,0,0, '{}', '{}')",
-            ("task",),
-        )
         rows = [
-            ("s1", "settled", "claudexor::codex=primary", base - 10, base - 100, base - 70),
-            ("s2", "settled", "claudexor::codex=primary", base - 20, base - 200, base - 110),
+            ("s1", "settled", "claudexor::codex=primary", base - 70, base - 100, base - 70),
+            ("s2", "settled", "claudexor::codex=primary", base - 540, base - 630, base - 540),
             ("r1", "released", "claudexor::codex=primary", base - 30, base - 40, None),
             ("u1", "unresolved", "claudexor::codex=primary", base - 40, base - 50, None),
             ("other", "settled", "other-model", base - 15, base - 80, base - 40),
@@ -53,8 +42,8 @@ def _seed(root, monkeypatch):
         ]
         for seq, (attempt_id, state, model, epoch, started, ended) in enumerate(rows, 1):
             txn.conn.execute(
-                "INSERT INTO attempts (attempt_id, revision, seq, seq_first, state, model, category, "
-                "ts_dispatched, ts_final, ts_last, ts_last_epoch) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO attempts (attempt_id, revision, seq, seq_first, state, model, category, provider, "
+                "ts_dispatched, ts_final, ts_last, ts_last_epoch) VALUES (?,?,?,?,?,?,?, 'claudexor',?,?,?,?)",
                 (attempt_id, 1, seq, seq, state, model, "task",
                  _iso(started), _iso(ended) if ended is not None else None,
                  _iso(ended or started), epoch),
@@ -89,12 +78,13 @@ def _seed(root, monkeypatch):
 
 def test_row_renders_ledger_snapshot_and_stored_engine_without_a_daemon(tmp_path, monkeypatch):
     _forbid_daemon(monkeypatch)
-    _seed(tmp_path, monkeypatch)
-    line = engine_pool_line(tmp_path)
-    assert "primary claudexor::codex=primary last 10 min: 2 settled, 1 released, 1 unresolved" in line
-    assert "dispatch→answer median 60.0s, p90 84.0s" in line
-    assert "engine: loop utilisation 0.97, delay p50 12ms p99 80ms samples 20, observed 2026-11-04T12:00:00+00:00" in line
-    assert "control latency: discovery 0.012s, accounts 0.040s, total 0.080s, observed 2026-11-04 12:00:00,000" in line
+    _seed(tmp_path)
+    with live_route_scope(read_only_settings={"OUROBOROS_MODEL": "claudexor::codex=primary"}):
+        line = engine_pool_line(tmp_path)
+    assert "claudexor::codex=primary (all roles/accounts), updated in this runtime ledger over 10 min: 2 settled, 1 released, 1 unresolved" in line
+    assert "dispatch→settlement (n=2) median 60.0s, p90 84.0s" in line
+    assert "Claudexor engine: loop utilisation 0.97, delay p50 12ms p99 80ms samples 20, observed 2026-11-04T12:00:00+00:00" in line
+    assert "Claudexor control latency: discovery 0.012s, accounts 0.040s, total 0.080s, observed 2026-11-04 12:00:00,000" in line
     # A document from before the cap and the acting counts were published: each absent count is named.
     assert ("project worker pool: owner cap on acting tasks not observed, total 8, with a task not observed, "
             "acting not observed, waiting on their process not observed, booting not observed, "
@@ -109,11 +99,42 @@ def test_row_renders_ledger_snapshot_and_stored_engine_without_a_daemon(tmp_path
         assert name not in source
 
 
+def test_main_attempts_follow_the_ledger_key_not_the_slot_spelling(tmp_path, monkeypatch):
+    from ouroboros import usage_store
+
+    _forbid_daemon(monkeypatch)
+    # The direct API and the router can book identical model strings. A named key stands alone.
+    rows = [
+        ("openai", "openai/example", "released", "task"),
+        ("openrouter", "openai/example", "settled", "task"),
+        ("openai", "openai@work::example", "dispatched", "review"),
+        ("local", "local-model", "reserved", None),
+    ]
+    with usage_store.hold(tmp_path) as txn:
+        for i, row in enumerate(rows, 1):
+            txn.conn.execute(
+                "INSERT INTO attempts (attempt_id, revision, seq, seq_first, provider, model, state, category, "
+                "kind, ts_last_epoch) VALUES (?,1,?,?,?,?,?,?,'attempt',?)", (str(i), i, i, *row, time.time()))
+
+    def observe(model, **settings):
+        with live_route_scope(read_only_settings={"OUROBOROS_MODEL": model, **settings}):
+            return engine_pool_line(tmp_path).split("; engine:")[0]
+
+    assert observe("openai::example").endswith("0 settled, 1 released")
+    assert observe("openai/example").endswith("1 settled, 0 released")  # no dispatch stamp: no duration
+    assert observe("openai@work::example", OUROBOROS_CONNECTIONS=[
+        {"kind": "openai", "name": "work", "api_key": "fixture"}]).endswith("0 settled, 0 released, 1 dispatched")
+    assert "not observed" in observe("openai@missing::example")
+    assert observe("openai::unused").endswith("0 updates/10m")
+    local = observe("openai::example", USE_LOCAL_MAIN=True)
+    assert "local-model" in local and local.endswith("0 settled, 0 released, 1 reserved")
+
+
 def test_each_absent_source_says_not_observed(tmp_path, monkeypatch):
     _forbid_daemon(monkeypatch)
     line = engine_pool_line(tmp_path)
     for phrase in (
-        "primary binding: not observed",
+        "primary (Main): not observed",
         "engine: not observed",
         "control latency: not observed",
         "pool: not observed",
@@ -138,7 +159,7 @@ def test_vitals_carry_the_row(tmp_path, monkeypatch):
 
     _forbid_daemon(monkeypatch)
     fact = vitals_fact(tmp_path, observed_at="2026-11-04T12:00:00+00:00")
-    assert "primary binding: not observed" in fact["engine_pool"]
+    assert "primary (Main): not observed" in fact["engine_pool"]
     assert "engine pool" in vitals_line(fact)
 
 
@@ -222,4 +243,3 @@ def test_indexed_attempt_read_is_the_only_attempt_query():
     text = Path("ouroboros/engine_facts.py").read_text(encoding="utf-8")
     assert "INDEXED BY attempts_category_time" in text
     assert "read_usage_records" not in text
-    assert "SELECT 1 FROM attempts LIMIT 1" in text

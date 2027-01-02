@@ -62,6 +62,7 @@ class RoomWitness:
         self.pieces = []
         self._pieces_complete = True
         self.groups = {group['key']: group for group in getattr(snapshot, 'conversations', ())}
+        self.conversation_chars = {}
         self.forms = {}
         self.refs = []
 
@@ -92,14 +93,35 @@ class RoomWitness:
                 self.end = start + len(text)
                 fact = {**self.piece_fact(key), **self.selections()}
                 self.pieces.append({**fact, 'start': start, 'chars': len(text)})
+                if key[0] == 'conversations' and key[1] in ('group', 'counted'):
+                    self._weigh_conversation(key, text, fact.get('sample_room'))
         except Exception:
             # An unobserved room piece is not a fit note. Fall back to the whole room.
             self.pieces.clear()
+            self.conversation_chars.clear()
             self._pieces_complete = False
             raise
         finally:
             self.forms, self.refs = {}, []
         return text
+
+    def _weigh_conversation(self, key, text, sample_room):
+        """The selected system pieces, before the trace's sample limit. Never repeat a title or a route."""
+        from ouroboros.memory_view import json_chars
+
+        sizes = self.conversation_chars
+        kind = 'combined'
+        chars = json_chars(text)
+        if key[1] == 'group':
+            group = self.groups[key[2]]
+            kind = ('Places' if group.get('place') else 'Main' if key[2] == 'main' else
+                    'Projects' if key[2].startswith('project:') else 'other')
+            # A notice alone can identify a Place without naming its connector and conversation.
+            if kind == 'other' and any(room.get('facts', {}).get('place') for room in group['rooms']):
+                kind = 'Places'
+            if kind == 'Places' and chars > sizes.get('largest', 0):
+                sizes.update(largest=chars, sample_room=sample_room)
+        sizes[kind] = sizes.get(kind, 0) + chars
 
     def piece_fact(self, key):
         if key[0] != 'conversations':

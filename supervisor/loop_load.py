@@ -10,7 +10,7 @@ how long its outermost acquisitions waited and held it, from which code site the
 longest hold came, and per code site the count, total and longest hold (``hold_by_site``: the
 sites are the lexical acquisitions of Q, so the table is bounded by the code, and it is what
 says whether a minute's hold time is one long barrier or many ordinary holds slowed by the
-machine; ``machine_load`` adds the load averages and cores). Each window is a measurement only: nothing here touches disk,
+machine; ``machine_load`` adds load averages, cores and server CPU). Each window is a measurement only: nothing here touches disk,
 a store or the event bus, decides anything or can raise into the code it measures, and its
 one reader drains it (returns it and starts the next). Stdlib and the event taxonomy only,
 so the queue module builds Q from it at import.
@@ -222,7 +222,23 @@ class ConsumerWindow:
         self._lag: Dict[str, float] = {}
         self._telemetry_active: tuple[str, float, int] | None = None
         self._previous_pass_end: float | None = None
+        self._cpu_sample: tuple[float, float] | None = None
         self._passes = self._pass_window()
+
+    def server_cpu(self) -> tuple[float | None, float | None]:
+        """Only the loop thread samples, once per load row. 100% is one logical CPU."""
+        try:
+            now, cpu = time.monotonic(), time.process_time()
+        except OSError:
+            self._cpu_sample = None
+            return None, None
+        previous, self._cpu_sample = self._cpu_sample, (now, cpu)
+        if previous is None:
+            return None, None
+        elapsed, used = now - previous[0], cpu - previous[1]
+        if elapsed <= 0 or used < 0:
+            return None, None
+        return 100 * used / elapsed, elapsed
 
     @staticmethod
     def _pass_window() -> dict:
@@ -294,13 +310,15 @@ class ConsumerWindow:
 
 
 def machine_load() -> Dict[str, Any]:
-    """The machine this minute, so a slow minute reads against what else ran: the 1-, 5- and 15-minute load
-    averages (None where the OS keeps none, as on Windows: unknown, never 0) and the logical CPU count."""
+    """Machine load averages (1, 5 and 15 minutes; None on Windows), logical CPUs and
+    the server process's CPU use since the last sample, including any folded idle stretch."""
     try:
         load = [round(value, 2) for value in os.getloadavg()]
     except (AttributeError, OSError):
         load = None
-    return {"load_avg": load, "cpus": os.cpu_count()}
+    percent, interval = CONSUMER.server_cpu()
+    return {"load_avg": load, "cpus": os.cpu_count(),
+            "server_cpu_percent": percent, "server_cpu_interval_sec": interval}
 
 
 CONSUMER = ConsumerWindow()
