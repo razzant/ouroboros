@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import threading
 import time
 
 
@@ -14,6 +15,7 @@ _SAFE_BENCHMARK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 _RUN_ID_COUNTER = 0
+_RUN_ID_LOCK = threading.Lock()
 
 
 def timestamp_run_id(prefix: str) -> str:
@@ -22,8 +24,10 @@ def timestamp_run_id(prefix: str) -> str:
     # collide when two runs start in the same second (observed run-dir merges
     # and split empty dirs in bench_runs).
     global _RUN_ID_COUNTER
-    _RUN_ID_COUNTER += 1
-    return f"{safe or 'run'}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid():d}{_RUN_ID_COUNTER:02d}"
+    with _RUN_ID_LOCK:  # launches of one process may start together: each keeps the number that it took
+        _RUN_ID_COUNTER += 1
+        number = _RUN_ID_COUNTER
+    return f"{safe or 'run'}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid():d}{number:02d}"
 
 
 def run_root(benchmark: str, run_id: str = "") -> pathlib.Path:

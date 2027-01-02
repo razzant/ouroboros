@@ -26,7 +26,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-from typing import Any, Mapping, MutableMapping, Optional, Sequence
+from dataclasses import replace
+from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence
 
 from ouroboros.configured_subagents import (
     MINTED_FROM_FACTORY_DEFAULT,
@@ -267,6 +268,14 @@ def container_subagents_setting(model: str, host_raw: Any) -> str:
     return serialize_configured_subagents(make_configured_subagents(rows))
 
 
+def renamed_subagents_setting(raw: Any, name: Callable[[str], str]) -> str:
+    """The same roster with the model of every API row under the name that ``name`` gives it."""
+    config = _roster(raw)
+    rows = (replace(row, route=replace(row.route, target_id=name(row.route.target_id)))
+            if row.route.kind == ROUTE_KIND_API_MODEL else row for row in config.items)
+    return serialize_configured_subagents(make_configured_subagents(tuple(rows), enabled=config.enabled))
+
+
 def host_pool_session_targets(host_raw: Any) -> list[str]:
     """The host review pool's agent-session seats, as their ``harness[=model]``
     targets in row order — the seats a task container cannot run."""
@@ -327,7 +336,7 @@ def runtime_actor_snapshot(
     """Normalize and compare the actor exposed by a target runtime's settings.
 
     The caller owns transport and refusal policy.  This helper owns the one canonical parser
-    and comparison so ProgramBench and both OSWorld runners cannot disagree about what an
+    and comparison so the OSWorld runners cannot disagree about what an
     exact fixed-model actor means.  The returned payload is non-secret and manifest-safe.
     """
     model = str(expected_model or "").strip()

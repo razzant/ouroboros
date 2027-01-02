@@ -630,8 +630,8 @@ def test_the_two_out_of_tree_mirrors_stay_pinned_to_the_derived_vocabulary():
     """
     repo = pathlib.Path(__file__).resolve().parents[1]
 
-    harbor = (repo / "devtools/benchmarks/terminal_bench/harbor_installed_agent.py").read_text(encoding="utf-8")
-    runner = (repo / "devtools/benchmarks/terminal_bench/container_task_runner.py").read_text(encoding="utf-8")
+    harbor = (repo / "devtools/benchmarks/harbor_agent/agent.py").read_text(encoding="utf-8")
+    runner = (repo / "devtools/benchmarks/harbor_agent/container_task_runner.py").read_text(encoding="utf-8")
     assert '"truncation_reason_codes": sorted(RUNTIME_TRUNCATION_REASON_CODES)' in harbor
     assert '"truncated": reason_code in truncation_codes' in runner
     assert "max_rounds_exceeded" not in harbor and "max_rounds_exceeded" not in runner

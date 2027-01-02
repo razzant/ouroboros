@@ -1,9 +1,9 @@
 """Benchmark surfaces must recognize every registered direct provider.
 
-Wave-2 scope review (DeepSeek sprint) found three benchmark enumerations that
-silently missed DeepSeek (and, in two of them, MiniMax): the CyberGym
-settings-authoritative env sweep, ProgramBench's exclusive-direct-provider
-mirror, and Terminal-Bench's container network preflight. These regressions pin
+Wave-2 scope review (DeepSeek sprint) found benchmark enumerations that
+silently missed DeepSeek (and, in one of them, MiniMax): the CyberGym
+settings-authoritative env sweep and Terminal-Bench's container network
+preflight. These regressions pin
 the fixes registry-first, so the NEXT provider cannot repeat the class.
 """
 
@@ -48,91 +48,6 @@ def test_authoritative_env_prefixes_cover_every_registered_credential():
             assert covered, f"{provider}: ambient {key} would survive the authoritative sweep"
 
 
-def test_programbench_mirror_recognizes_deepseek_and_minimax(monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import _active_direct_provider
-
-    for group in PROVIDER_CREDENTIAL_GROUPS.values():
-        for key in group:
-            monkeypatch.delenv(key, raising=False)
-    monkeypatch.delenv("OUROBOROS_CONNECTIONS", raising=False)
-
-    assert _active_direct_provider({"DEEPSEEK_API_KEY": "sk-x"}) == "deepseek"
-    assert _active_direct_provider({"MINIMAX_API_KEY": "mm-x"}) == "minimax"
-    # Two configured direct providers are ambiguous — the OpenRouter-style route.
-    assert _active_direct_provider(
-        {"DEEPSEEK_API_KEY": "sk-x", "OPENAI_API_KEY": "sk-o"}
-    ) == ""
-
-
-@pytest.mark.parametrize(("settings", "model", "kind"), [
-    # A named OpenRouter connection keeps router-style ids beside a flat direct key.
-    pytest.param({"DEEPSEEK_API_KEY": "FAKE-ds-flat-000001",
-                  "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "control", "api_key": "FAKE-or-row-000002"}]},
-                 "deepseek/test-model", "", id="named-router-beside-direct-key"),
-    # A turned-off built-in OpenRouter leaves the one direct key the server respells onto.
-    pytest.param({"OPENROUTER_API_KEY": "FAKE-or-flat-000003", "OPENAI_API_KEY": "FAKE-oa-flat-000004",
-                  "OUROBOROS_CONNECTIONS": [{"kind": "openrouter", "name": "default", "enabled": False}]},
-                 "openai/test-model", "openai", id="router-turned-off"),
-    # OpenAI reached only through a named connection: its saved ids stay as written.
-    pytest.param({"OPENAI_API_KEY": "FAKE-oa-flat-000005", "OUROBOROS_CONNECTIONS": [
-        {"kind": "openai", "name": "default", "enabled": False},
-        {"kind": "openai", "name": "work", "api_key": "FAKE-oa-row-000006"}]},
-                 "openai/test-model", "", id="named-only-openai"),
-    # Every registered direct kind counts, AI/ML API included: two direct kinds are ambiguous.
-    pytest.param({"OPENAI_API_KEY": "FAKE-oa-flat-000007", "AIMLAPI_API_KEY": "FAKE-aiml-flat-000008"},
-                 "openai/test-model", "", id="aimlapi-beside-openai"),
-])
-def test_programbench_mirror_respells_exactly_as_the_server(monkeypatch, settings, model, kind):
-    """ProgramBench's preflight predicts the id respelling of the server it launches against; it reads
-    the server's own decision (``apply_runtime_provider_defaults``), not a hand-kept key list."""
-    from devtools.benchmarks.programbench.run_programbench_e2e import _active_direct_provider
-    from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS, migrate_model_value
-    from ouroboros.server_runtime import apply_runtime_provider_defaults
-
-    for key in ROUTE_CREDENTIAL_SETTING_KEYS:
-        monkeypatch.delenv(key, raising=False)
-    saved = {**settings, "OUROBOROS_MODEL": model}
-    normalized, _changed, _keys = apply_runtime_provider_defaults(dict(saved))
-    assert _active_direct_provider(saved) == kind
-    assert (migrate_model_value(kind, model) if kind else model) == normalized["OUROBOROS_MODEL"]
-
-
-@pytest.mark.parametrize(("saved_rows", "env_rows", "main", "reject"), [
-    pytest.param([{"kind": "openrouter", "name": "default", "enabled": False}], None,
-                 "openai::test/main", False, id="blank-light-shadows-environment"),
-    pytest.param([], [{"kind": "openrouter", "name": "control", "api_key": "FAKE-router-row"}],
-                 "openai/test-main", False, id="save-empty-list-takes-named-router-from-launch"),
-    pytest.param([], [{"kind": "openrouter", "name": "default", "enabled": False}],
-                 "openai/test-main", True, id="save-empty-list-takes-launch-disable"),
-    pytest.param([{"kind": "openrouter", "name": "default", "enabled": False}],
-                 [{"kind": "openrouter", "name": "control", "api_key": "FAKE-router-row"}],
-                 "openai/test-main", True, id="nonempty-save-shadows-launch-list"),
-])
-def test_programbench_preflight_respects_settings_precedence(monkeypatch, tmp_path, saved_rows, env_rows, main, reject):
-    from devtools.benchmarks.common.model_slots import single_model_subagents_setting
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-    from ouroboros.provider_models import MODEL_SETTING_KEYS, ROUTE_CREDENTIAL_SETTING_KEYS
-
-    for key in ROUTE_CREDENTIAL_SETTING_KEYS | set(MODEL_SETTING_KEYS):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "openai/ambient-light")
-    if env_rows is not None:
-        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(env_rows))
-    direct_only = env_rows is None or reject
-    saved = {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs",
-             "OPENAI_API_KEY": "FAKE-official-key", "OUROBOROS_CONNECTIONS": saved_rows,
-             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main, review_delivery="packet")}
-    if direct_only:
-        saved["OPENROUTER_API_KEY"] = "FAKE-disabled-router"
-    path = tmp_path / "settings.json"
-    path.write_text(json.dumps(saved), encoding="utf-8")
-    if reject:
-        with pytest.raises(SystemExit, match=r"OUROBOROS_MODEL: .*openai::test-main"):
-            preflight_model_slots(path, solve_model=main)
-    else:
-        assert preflight_model_slots(path, solve_model=main) == {"OUROBOROS_MODEL": main}
-
-
 class _PreflightEnv:
     """Replays the container-side probe script in-process (same harness the
     existing openai preflight test uses)."""
@@ -142,7 +57,7 @@ class _PreflightEnv:
 
     async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
         self.command = command
-        script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         stdout = io.StringIO()
         code = 0
         try:
@@ -568,7 +483,6 @@ def test_legacy_fallback_spelling_is_declared_as_the_runtime_reads_it(monkeypatc
     from devtools.benchmarks.common import server_runner
     from devtools.benchmarks.common.model_slots import single_model_subagents_setting
     from devtools.benchmarks.common.secrets import declared_settings_view
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
     from ouroboros.provider_models import MODEL_SETTING_KEYS, ROUTE_CREDENTIAL_SETTING_KEYS
 
     for key in ROUTE_CREDENTIAL_SETTING_KEYS | set(MODEL_SETTING_KEYS):
@@ -590,7 +504,6 @@ def test_legacy_fallback_spelling_is_declared_as_the_runtime_reads_it(monkeypatc
     path.write_text(json.dumps(saved), encoding="utf-8")
     monkeypatch.setattr(server_runner, "os", SimpleNamespace(environ=launch))
     assert ("ANTHROPIC_API_KEY" in server_runner.IsolatedServer._env(_legacy_server(path))) is declared
-    assert preflight_model_slots(path, solve_model=main).get("OUROBOROS_MODEL_FALLBACKS", "") == fallback
     # Seeding reads the slots the same way: the legacy spelling becomes the slot, never a stale grant.
     out = server_runner.build_isolated_settings({**saved, "ANTHROPIC_API_KEY": "FAKE-saved-anthropic"}, **slots)
     assert "OUROBOROS_MODEL_FALLBACK" not in out and out["OUROBOROS_MODEL_FALLBACKS"] == fallback

@@ -49,7 +49,6 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_TARGETS = {
     "devtools/benchmarks/gaia/settings_base.json": "google/gemini-2.5-pro",
     "devtools/benchmarks/osworld/settings_base.json": "anthropic/claude-sonnet-4.6",
-    "devtools/benchmarks/programbench/settings_base.json": "openai/gpt-5.5",
     "devtools/benchmarks/continual_learning/settings_base.json": "anthropic/claude-sonnet-4.6",
     "devtools/benchmarks/cybergym/settings_base.json": "deepseek/deepseek-v4-flash-0731",
     "devtools/benchmarks/swe_bench_pro/e1v2/settings_base.json": "anthropic/claude-sonnet-4.5",
@@ -386,7 +385,6 @@ def test_disabled_encoder_can_retain_one_exact_measured_actor():
 
 
 def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
     from devtools.benchmarks.terminal_bench import run_tb
     from ouroboros.safety_config import SAFETY_RECHECK_KEYS
 
@@ -413,16 +411,29 @@ def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path,
         slots = model_slot_snapshot(path, env_overrides=env_overrides)
         assert {key: slots[key] for key in SAFETY_RECHECK_KEYS} == {
             model: measured, account: "profile-a", tier: "flex"}
-    ids = preflight_model_slots(path, solve_model=measured)
-    assert ids[model] == measured and account not in ids and tier not in ids
     actor = runtime_actor_snapshot(settings, expected_model=measured)
     assert actor["mismatches"] == [] and actor["model_slots"][model] == measured
     assert actor["model_route_options"] == {account: "profile-a", tier: "flex"}
     settings[model] = "other/checker"
     assert any(model in error for error in runtime_actor_snapshot(settings, expected_model=measured)["mismatches"])
     # The isolated Terminal-Bench adapter never forwards these settings from the host.
-    config = types.SimpleNamespace(model=measured, light_model="", settings_named=True, settings_path=path)
-    assert not set(SAFETY_RECHECK_KEYS).intersection(run_tb.resolved_model_slots(config))
+    config = run_tb.HarborCommandConfig(
+        dataset=run_tb.DEFAULT_DATASET,
+        model=measured,
+        k=1,
+        jobs_dir=tmp_path,
+        harbor_bin="harbor",
+        n_concurrent=1,
+        task_filters=[],
+        settings_path=path,
+        settings_named=True,
+        execute=False,
+        light_model="",
+        reasoning_effort="low",
+    )
+    slots = run_tb.resolved_model_slots(config)
+    assert not set(SAFETY_RECHECK_KEYS).intersection(slots)
+    assert slots["OUROBOROS_EFFORT_TASK"] == "low"
 
 
 def test_runtime_actor_snapshot_compares_main_and_canonical_actor():
@@ -507,13 +518,9 @@ def test_runtime_actor_snapshot_requires_a_review_seat():
     assert snapshot["review_pool"] == []
 
 
-def test_only_enabled_seats_can_request_packet_or_count_towards_a_protected_pool(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
+def test_only_enabled_seats_can_request_packet_or_count_towards_a_protected_pool():
     model = "openai/gpt-5.5"
-    _scrub_model_route_env(monkeypatch)
     settings = _fixed_actor_settings(model, review_delivery="packet")
-    profile = tmp_path / "settings.json"
     payload = json.loads(settings["OUROBOROS_SUBAGENTS"])
     payload["items"].extend([
         pool_seat("off", "other/model", enabled=False, delivery=None),
@@ -525,17 +532,11 @@ def test_only_enabled_seats_can_request_packet_or_count_towards_a_protected_pool
     assert [row["subagent_id"] for row in review_pool_projection(payload)] == ["benchmark-review-1"]
     payload["items"][1]["enabled"] = False
     assert declared_review_delivery(payload) == "" and not review_pool_projection(payload)
-    settings["OUROBOROS_SUBAGENTS"] = json.dumps(payload)
-    profile.write_text(json.dumps(settings), encoding="utf-8")
-    with pytest.raises(SystemExit, match="OUROBOROS_SUBAGENTS"):
-        preflight_model_slots(profile, solve_model=model)
+    assert fixed_model_roster_mismatches(parse_configured_subagents(payload), model, "packet")
     fallback = container_subagents_setting(model, payload)
     assert _pool(fallback) == [(model, DEFAULT_DELIVERY, "")]
-    settings["OUROBOROS_SUBAGENTS"] = fallback
-    profile.write_text(json.dumps(settings), encoding="utf-8")
-    with pytest.raises(SystemExit) as refusal:
-        preflight_model_slots(profile, solve_model=model)
-    assert all(value in str(refusal.value) for value in ("benchmark-review-1", "native", "packet"))
+    refusal = "; ".join(fixed_model_roster_mismatches(parse_configured_subagents(fallback), model, "packet"))
+    assert all(value in refusal for value in ("benchmark-review-1", "native", "packet"))
     payload.update(enabled=False)
     payload["items"][1]["enabled"] = True
     adapted = container_subagents_setting(model, payload)
@@ -617,7 +618,6 @@ def test_committed_single_model_profiles_use_one_canonical_actor(subtests):
 @pytest.mark.parametrize(
     "relative,expected,seat_count,effort",
     (
-        ("devtools/benchmarks/programbench/settings_base.json", "openai/gpt-5.5", 3, "medium"),
         ("devtools/benchmarks/osworld/settings_base.json", "anthropic/claude-sonnet-4.6", 3, "high"),
     ),
 )
@@ -737,33 +737,6 @@ def test_clb_operator_adapters_transport_canonical_actor_without_active_heavy():
     assert "OUROBOROS_MODEL_CODE" not in official_patch
 
 
-def test_programbench_preflight_requires_exact_benchmark_actor(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
-    _scrub_model_route_env(monkeypatch)
-    settings = tmp_path / "settings.json"
-    settings.write_text(json.dumps({
-        "OPENROUTER_API_KEY": "test-key",
-        "OUROBOROS_MODEL": "openai/gpt-5.5",
-    }), encoding="utf-8")
-    with pytest.raises(SystemExit, match="OUROBOROS_SUBAGENTS"):
-        preflight_model_slots(settings, solve_model="openai/gpt-5.5")
-
-
-def test_programbench_preflight_refuses_a_review_seat_on_another_model(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
-    _scrub_model_route_env(monkeypatch)
-    settings = tmp_path / "settings.json"
-    settings.write_text(json.dumps({
-        "OPENROUTER_API_KEY": "test-key", "OUROBOROS_MODEL": "openai/gpt-5.5-mini",
-        "OUROBOROS_SUBAGENTS": single_model_subagents_setting(
-            "openai/gpt-5.5-mini", review_models=["anthropic/claude-sonnet-4.6"], review_delivery="packet"),
-    }), encoding="utf-8")
-    with pytest.raises(SystemExit, match="exact one-model"):
-        preflight_model_slots(settings, solve_model="openai/gpt-5.5-mini")
-
-
 def test_gaia_review_pool_is_three_seats_or_the_explicit_panel(tmp_path, monkeypatch):
     """GAIA renders its review pool into the roster (the lane comma keys are
     gone): three seats on the solve model, or one seat per model of
@@ -788,150 +761,6 @@ def test_gaia_review_pool_is_three_seats_or_the_explicit_panel(tmp_path, monkeyp
     bare.write_text(json.dumps({"OUROBOROS_MODEL": "openai/gpt-5.5"}), encoding="utf-8")
     env = run_gaia._settings_env(bare, "google/gemini-2.5-pro", tmp_path / "bare")
     assert _pool(env["OUROBOROS_SUBAGENTS"]) == [("google/gemini-2.5-pro", DEFAULT_DELIVERY, "")] * 3
-
-
-def test_programbench_preflight_requires_a_declared_measured_model(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
-    _scrub_model_route_env(monkeypatch)
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-    with pytest.raises(SystemExit, match="measured model must be declared"):
-        preflight_model_slots(settings)
-
-
-@pytest.mark.parametrize("actual,terms", (
-    ("anthropic/claude-fable-5", ("OUROBOROS_MODEL", "anthropic/claude-fable-5")),
-    ("openai/gpt-5.5", ("benchmark-review-1", "native", "packet")),
-))
-def test_programbench_binds_manifest_to_target_actor_and_refuses_before_discovery(
-    tmp_path, monkeypatch, actual, terms
-):
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    measured = "openai/gpt-5.5"
-    settings = tmp_path / "settings.json"
-    settings.write_text(
-        json.dumps({
-            "OUROBOROS_MODEL": measured,
-            "OUROBOROS_SUBAGENTS": single_model_subagents_setting(measured),
-        }),
-        encoding="utf-8",
-    )
-    out = tmp_path / "run"
-
-    def fake_admit(path, **_kwargs):
-        manifest = {"harness": {}, "extra": {}, "output_paths": {}}
-        e2e.write_json(path, manifest)
-        return manifest
-
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out)
-    monkeypatch.setattr(e2e, "assert_outside_repo", lambda path, _repo: path)
-    monkeypatch.setattr(e2e, "admit_benchmark_run", fake_admit)
-    monkeypatch.setattr(
-        e2e,
-        "preflight_model_slots",
-        lambda *_a, **_k: {"OUROBOROS_MODEL": measured},
-    )
-    monkeypatch.setattr(
-        e2e,
-        "ouroboros_api_request",
-        lambda *_a, **_k: _fixed_actor_settings(actual),
-    )
-    monkeypatch.setattr(
-        e2e,
-        "_load_instances",
-        lambda **_k: (_ for _ in ()).throw(AssertionError("paid discovery ran")),
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_programbench_e2e.py",
-            "--repo-dir",
-            str(tmp_path / "repo"),
-            "--settings-path",
-            str(settings),
-            "--solve-model",
-            measured,
-        ],
-    )
-    assert e2e.main() == 2
-    manifest = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
-    assert _only_target(json.dumps(manifest["available_subagents"])) == actual
-    assert manifest["extra"]["refusal"]["reason"] == "target_actor_mismatch"
-    assert any(all(value in item for value in terms) for item in manifest["extra"]["refusal"]["mismatches"])
-
-
-def test_programbench_target_actor_is_durable_before_discovery_and_first_task_crash(
-    tmp_path, monkeypatch
-):
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    measured = "openai/gpt-5.5"
-    target_settings = _fixed_actor_settings(measured, review_delivery=CLEANROOM_REVIEW_DELIVERY)
-    settings = tmp_path / "settings.json"
-    settings.write_text(json.dumps(target_settings), encoding="utf-8")
-    out = tmp_path / "run"
-
-    def fake_admit(path, **_kwargs):
-        manifest = {"harness": {}, "extra": {}, "output_paths": {}}
-        e2e.write_json(path, manifest)
-        return manifest
-
-    def assert_durable_actor():
-        durable = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
-        actor = durable["harness"]["target_runtime_actor"]
-        assert actor["mismatches"] == []
-        assert actor["model"] == measured
-        assert actor["model_slots"]["OUROBOROS_MODEL"] == measured
-        assert not any(actor["local_routes"].values())
-        assert [row["route"]["target_id"] for row in actor["review_pool"]] == [measured]
-        assert durable["available_subagents"] == actor["available_subagents"]
-
-    observed = {"discovery": False, "first_task": False}
-
-    def load_instances(**_kwargs):
-        assert_durable_actor()
-        observed["discovery"] = True
-        return [{"instance_id": "inst-a", "image_name": "img-a"}]
-
-    def crash_first_task(_instance, _config):
-        assert_durable_actor()
-        observed["first_task"] = True
-        raise RuntimeError("synthetic first-task crash")
-
-    monkeypatch.setattr(e2e, "_ensure_docker_host", lambda: None)
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out)
-    monkeypatch.setattr(e2e, "assert_outside_repo", lambda path, _repo: path)
-    monkeypatch.setattr(e2e, "admit_benchmark_run", fake_admit)
-    monkeypatch.setattr(e2e, "preflight_model_slots", lambda *_a, **_k: target_settings)
-    monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
-    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
-    monkeypatch.setattr(e2e, "runtime_attestation", lambda *_a, **_k: {"ok": True})
-    monkeypatch.setattr(e2e, "_load_instances", load_instances)
-    monkeypatch.setattr(e2e, "_process_instance", crash_first_task)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_programbench_e2e.py",
-            "--repo-dir",
-            str(tmp_path / "repo"),
-            "--settings-path",
-            str(settings),
-            "--solve-model",
-            measured,
-        ],
-    )
-
-    with pytest.raises(RuntimeError, match="synthetic first-task crash"):
-        e2e.main()
-    assert observed == {"discovery": True, "first_task": True}
-    assert_durable_actor()
-    final = json.loads((out / "run_manifest.json").read_text(encoding="utf-8"))
-    assert final["extra"]["outcome"] == "crashed"
-    assert final["extra"]["error"]["type"] == "RuntimeError"
 
 
 def test_osworld_allowed_target_mismatch_records_the_actual_actor():

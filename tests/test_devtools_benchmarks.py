@@ -11,7 +11,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,27 +18,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from devtools.benchmarks.common.official_commands import programbench_eval_cmd, swebench_eval_cmd
+from devtools.benchmarks.common.official_commands import swebench_eval_cmd
 from devtools.benchmarks.osworld.normalize_logs import normalize_bundle
 from devtools.benchmarks.common.manifests import benchmark_run_manifest, repo_provenance
-from devtools.benchmarks.programbench.programbench_adapter import (
-    build_instruction,
-    build_ouroboros_task_body,
-    classify_infra_failure,
-    cleanroom_image_ref,
-    container_name_for_instance,
-    create_submission_tarball,
-    prepare_seeded_workspace,
-    preflight_cleanroom_container,
-    seed_workspace_from_image,
-    start_cleanroom_container,
-    submit_and_wait,
-    terminal_task_status,
-    verify_reference_executable_runnable,
-)
 from devtools.benchmarks.swe_bench.presets import resolve_preset
 from tests._source_scan import parse as parse_source
-from tests._cases import chosen_rows
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
 
@@ -84,23 +67,10 @@ def test_runtime_core_does_not_import_devtools():
     assert not offenders
 
 
-def test_official_command_builders_do_not_replace_scoring(monkeypatch):
-    from devtools.benchmarks.common import official_commands
-
-    monkeypatch.setattr(official_commands, "resolve_programbench_cli", lambda: ["/opt/homebrew/bin/programbench"])
-    monkeypatch.delenv("PROGRAMBENCH_DOCKER_CPUS", raising=False)
-    # The builders stringify the Path via str(); compare against the platform
-    # spelling so the argv-structure assertion stays valid on Windows too
-    # (str(Path("/runs/pb")) == "\\runs\\pb" there).
-    pb_run = str(Path("/runs/pb"))
+def test_official_command_builders_do_not_replace_scoring():
+    # The builder stringifies the Path via str(); compare against the platform
+    # spelling so the argv-structure assertion stays valid on Windows too.
     preds = str(Path("/runs/predictions.jsonl"))
-    assert programbench_eval_cmd(Path("/runs/pb")) == [
-        "/opt/homebrew/bin/programbench",
-        "eval",
-        pb_run,
-        "--docker-cpus",
-        "4",
-    ]
     assert swebench_eval_cmd("princeton-nlp/SWE-bench_Verified", Path("/runs/predictions.jsonl"), "ouroboros", 2) == [
         "python",
         "-m",
@@ -247,8 +217,6 @@ def test_task_result_row_explicit_falsy_kwargs_override_metadata():
 def test_executable_devtools_entrypoints_support_direct_help():
     scripts = [
         "devtools/benchmarks/programbench/run_programbench.py",
-        "devtools/benchmarks/programbench/run_programbench_e2e.py",
-        "devtools/benchmarks/programbench/export_programbench_submissions.py",
         "devtools/benchmarks/harness_bench_fast/ouroboros_cli_wrapper.py",
         "devtools/benchmarks/terminal_bench/run_harbor_smoke.py",
         "devtools/benchmarks/terminal_bench/run_tb.py",
@@ -881,785 +849,12 @@ def test_gaia_solver_isolates_generic_subprocess_error(monkeypatch, tmp_path):
     assert "SUBPROCESS ERROR" in result["stderr_tail"]
 
 
-def test_programbench_task_body_sets_executor_and_protected_policy(tmp_path):
-    workspace = tmp_path / "workspace"
-    _git_repo(workspace)
-
-    body = build_ouroboros_task_body(
-        instruction="solve",
-        workspace_host_path=workspace,
-        container_name="pb-cleanroom",
-        protected_backend_paths=["/workspace/reference_executable"],
-    )
-
-    assert body["allowed_resources"] == {"web": False, "network": False, "internet": False}
-    assert body["actor_id"] == "programbench"
-    assert body["source"] == "programbench"
-    assert "actor_id" not in body["metadata"]
-    assert body["executor_ref"]["type"] == "docker_exec"
-    assert body["executor_ref"]["network"] == "none"
-    protected = body["resource_policy"]["protected_artifacts"][0]
-    assert protected["role"] == "black_box_reference"
-    assert protected["allow"] == ["execute"]
-    assert {"read_bytes", "hash", "static_introspection", "dynamic_trace", "debug"} <= set(protected["deny"])
-    # House rule: benches measure the single-model Ouroboros harness.
-    from devtools.benchmarks.common.run_profile import NO_WEB_TOOLS
-    assert set(body["disabled_tools"]) == {"claude_code_edit", "schedule_subagent", *NO_WEB_TOOLS}
-    # POST /api/tasks accepts no top-level task_contract field; the pacing block
-    # rides in metadata.budget_profile and must already be in the normalized
-    # contract shape so build_task_contract() adopts it verbatim.
-    assert "task_contract" not in body
-    profile = body["metadata"]["budget_profile"]
-    assert profile == {
-        "cost_hard_stop_pct": 0,
-        "improvement_policy": "fixed",
-        "max_improvement_passes": 6,
-        "reserve_finalization_pct": 15,
-    }
-    # Advisory acceptance claims ride the body top-level (gateway-normalized);
-    # the wording stays task-general (no benchmark-specific oracle taxonomy).
-    claims = body["acceptance_claims"]
-    assert len(claims) == 1 and claims[0]["id"] == "behavioral_equivalence"
-    assert claims[0]["priority"] == "must"
-    from ouroboros.contracts.task_contract import build_task_contract, normalize_budget_profile
-
-    assert normalize_budget_profile(profile) == profile
-    assert build_task_contract(body)["budget_profile"] == profile
-
-
-def test_programbench_git_workspace_does_not_commit_protected_reference(tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "reference_executable").write_text("protected-bytes\n", encoding="utf-8")
-
-    build_ouroboros_task_body(
-        instruction="solve",
-        workspace_host_path=workspace,
-        container_name="pb-cleanroom",
-        protected_backend_paths=["/workspace/reference_executable"],
-    )
-
-    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    show = subprocess.run(["git", "show", "HEAD:reference_executable"], cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert head.returncode != 0
-    assert show.returncode != 0
-
-
-def test_programbench_submission_tarball_excludes_repo_noise(tmp_path):
-    workspace = tmp_path / "workspace"
-    (workspace / ".git").mkdir(parents=True)
-    (workspace / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
-    (workspace / ".ouroboros").mkdir()
-    (workspace / ".ouroboros" / "trace.json").write_text("{}\n", encoding="utf-8")
-    (workspace / "node_modules" / "pkg").mkdir(parents=True)
-    (workspace / "node_modules" / "pkg" / "index.js").write_text("junk\n", encoding="utf-8")
-    (workspace / "build").mkdir()
-    (workspace / "build" / "out.o").write_text("junk\n", encoding="utf-8")
-    (workspace / "dist").mkdir()
-    (workspace / "dist" / "bundle.js").write_text("junk\n", encoding="utf-8")
-    (workspace / "reference_executable").write_text("protected\n", encoding="utf-8")
-    (workspace / "solution.py").write_text("print('ok')\n", encoding="utf-8")
-
-    tar_path = create_submission_tarball(
-        workspace,
-        tmp_path / "submission.tar.gz",
-        protected_paths=["/workspace/reference_executable", "reference_executable"],
-    )
-
-    with tarfile.open(tar_path, "r:gz") as tar:
-        names = set(tar.getnames())
-    assert "solution.py" in names
-    assert ".git/HEAD" not in names
-    assert ".ouroboros/trace.json" not in names
-    assert "node_modules/pkg/index.js" not in names
-    assert "build/out.o" not in names
-    assert "dist/bundle.js" not in names
-    assert "reference_executable" not in names
-
-
-def test_programbench_submission_excludes_both_root_binaries(tmp_path):
-    """Source-submission contract: neither the agent-built ./executable nor the
-    reference binary may enter submission.tar.gz — the official eval rebuilds
-    via compile.sh, and a shipped binary would mask compile failures. Nested
-    files that merely SHARE the name stay in (they are ordinary source tree
-    content)."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "executable").write_bytes(b"\x7fELF-agent-built")
-    (workspace / "reference_executable").write_bytes(b"\x7fELF-reference")
-    (workspace / "compile.sh").write_text("#!/bin/sh\ncc -o executable main.c\n", encoding="utf-8")
-    (workspace / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
-    (workspace / "tools").mkdir()
-    (workspace / "tools" / "executable").write_text("just a source file\n", encoding="utf-8")
-
-    tar_path = create_submission_tarball(workspace, tmp_path / "submission.tar.gz")
-
-    with tarfile.open(tar_path, "r:gz") as tar:
-        names = set(tar.getnames())
-    assert "compile.sh" in names
-    assert "main.c" in names
-    assert "tools/executable" in names
-    assert "executable" not in names
-    assert "reference_executable" not in names
-
-
-def test_programbench_instance_path_stays_under_run_root(tmp_path):
-    from devtools.benchmarks.common.run_roots import safe_join_under
-
-    root = tmp_path / "programbench-run"
-    assert safe_join_under(root, "cheat/cheat") == root.resolve(strict=False) / "cheat" / "cheat"
-    with pytest.raises(ValueError, match="escapes run root"):
-        safe_join_under(root, "../escape")
-    with pytest.raises(ValueError, match="escapes run root"):
-        safe_join_under(root, "/tmp/escape")
-
-
-def test_programbench_cleanroom_preflight_requires_task_cleanroom_and_no_network(monkeypatch):
-    calls = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            stdout=json.dumps([
-                {
-                    "Config": {"Image": "ghcr.io/facebookresearch/programbench/foo:task_cleanroom"},
-                    "HostConfig": {"NetworkMode": "none"},
-                }
-            ]),
-            stderr="",
-        )
-
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
-    assert preflight_cleanroom_container("pb") == {
-        "image": "ghcr.io/facebookresearch/programbench/foo:task_cleanroom",
-        "network": "none",
-    }
-    assert calls[0][:2] == ["docker", "inspect"]
-
-
-def test_programbench_preflight_failure_writes_blocker_sidecars(tmp_path, monkeypatch):
-    import devtools.benchmarks.programbench.run_programbench as run_programbench
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    instruction = tmp_path / "instruction.txt"
-    instruction.write_text("solve", encoding="utf-8")
-    output = tmp_path / "programbench-ledger.jsonl"
-    manifest = tmp_path / "programbench-manifest.json"
-    monkeypatch.setattr(
-        run_programbench,
-        "preflight_cleanroom_container",
-        lambda _: (_ for _ in ()).throw(RuntimeError("docker missing")),
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_programbench.py",
-            "--allow-dirty-seed",
-            "--workspace",
-            str(workspace),
-            "--instruction-file",
-            str(instruction),
-            "--container-name",
-            "missing",
-            "--instance-id",
-            "case1",
-            "--ledger-output",
-            str(output),
-            "--manifest-output",
-            str(manifest),
-        ],
-    )
-
-    with pytest.raises(RuntimeError, match="docker missing"):
-        run_programbench.main()
-    row = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
-    manifest_json = json.loads(manifest.read_text(encoding="utf-8"))
-    assert row["status"] == "blocked"
-    assert row["reason_code"] == "cleanroom_preflight_failed"
-    assert manifest_json["requested_task_ids"] == ["case1"]
-
-
-def test_programbench_prepare_seeded_workspace_is_idempotent_on_solved_tree(tmp_path):
-    """Re-running prepare on an ALREADY-normalized workspace (reference present,
-    agent-built ./executable beside it after a solve) must preserve the real
-    reference and leave the agent's build product alone — never rename the
-    agent binary over the protected reference."""
-    from devtools.benchmarks.programbench.programbench_adapter import prepare_seeded_workspace
-
-    root = tmp_path / "ws"
-    root.mkdir()
-    (root / "reference_executable").write_bytes(b"REAL-REFERENCE")
-    (root / "executable").write_bytes(b"AGENT-BUILD")
-    layout = prepare_seeded_workspace(root)
-    assert (root / "reference_executable").read_bytes() == b"REAL-REFERENCE"
-    assert (root / "executable").read_bytes() == b"AGENT-BUILD"
-    assert layout["reference_host_path"] == str(root / "reference_executable")
-
-
-def test_programbench_prepare_only_normalizes_raw_workspace(tmp_path, monkeypatch):
-    """run_programbench (prepare-only) must run prepare_seeded_workspace before
-    body/submission creation: a raw cleanroom workspace has the REAL reference
-    at ./executable — unrenamed it would ship in the tarball while the task
-    body points agents at a nonexistent ./reference_executable."""
-    import devtools.benchmarks.programbench.run_programbench as run_programbench
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "executable").write_bytes(b"\x7fELF-raw-seeded-reference")
-    (workspace / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
-    instruction = tmp_path / "instruction.txt"
-    instruction.write_text("solve", encoding="utf-8")
-    output = tmp_path / "ledger.jsonl"
-    manifest = tmp_path / "manifest.json"
-    monkeypatch.setattr(run_programbench, "preflight_cleanroom_container",
-                        lambda _: {"image": "task_cleanroom", "network": "none"})
-    monkeypatch.setattr(sys, "argv", [
-        "run_programbench.py", "--allow-dirty-seed", "--workspace", str(workspace),
-        "--instruction-file", str(instruction), "--container-name", "pb",
-        "--instance-id", "case-prep", "--ledger-output", str(output),
-        "--manifest-output", str(manifest),
-    ])
-    run_programbench.main()
-
-    assert json.loads(manifest.read_text(encoding="utf-8"))["extra"]["server_observation"] == {
-        "available": False, "reason": "prepare_only_no_server"}
-    assert (workspace / "reference_executable").is_file()
-    assert not (workspace / "executable").exists()
-    with tarfile.open(next(tmp_path.rglob("submission.tar.gz")), "r:gz") as tar:
-        names = set(tar.getnames())
-    assert "main.c" in names
-    assert "reference_executable" not in names
-    assert "executable" not in names
-
-
-def test_programbench_submission_failure_writes_sidecars(tmp_path, monkeypatch):
-    import devtools.benchmarks.programbench.run_programbench as run_programbench
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "executable").write_bytes(b"\x7fELF-seeded-reference")
-    instruction = tmp_path / "instruction.txt"
-    instruction.write_text("solve", encoding="utf-8")
-    output = tmp_path / "programbench-ledger.jsonl"
-    manifest = tmp_path / "programbench-manifest.json"
-    monkeypatch.setattr(run_programbench, "preflight_cleanroom_container", lambda _: {"image": "task_cleanroom", "network": "none"})
-    monkeypatch.setattr(
-        run_programbench,
-        "create_submission_tarball",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("tar failed")),
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_programbench.py",
-            "--allow-dirty-seed",
-            "--workspace",
-            str(workspace),
-            "--instruction-file",
-            str(instruction),
-            "--container-name",
-            "pb",
-            "--instance-id",
-            "case2",
-            "--ledger-output",
-            str(output),
-            "--manifest-output",
-            str(manifest),
-        ],
-    )
-
-    with pytest.raises(RuntimeError, match="tar failed"):
-        run_programbench.main()
-    row = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
-    manifest_json = json.loads(manifest.read_text(encoding="utf-8"))
-    assert row["status"] == "failed"
-    assert row["reason_code"] == "submission_failed"
-    assert row["official_eval_status"] == "not_run"
-    assert manifest_json["requested_task_ids"] == ["case2"]
-    assert manifest_json["extra"]["failure_reason_code"] == "submission_failed"
-
-
-def test_programbench_official_eval_failure_writes_sidecars(tmp_path, monkeypatch):
-    import devtools.benchmarks.programbench.run_programbench as run_programbench
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "executable").write_bytes(b"\x7fELF-seeded-reference")
-    instruction = tmp_path / "instruction.txt"
-    instruction.write_text("solve", encoding="utf-8")
-    output = tmp_path / "programbench-ledger.jsonl"
-    manifest = tmp_path / "programbench-manifest.json"
-    submission = tmp_path / "submission.tar.gz"
-    monkeypatch.setattr(run_programbench, "preflight_cleanroom_container", lambda _: {"image": "task_cleanroom", "network": "none"})
-    monkeypatch.setattr(run_programbench, "create_submission_tarball", lambda *_args, **_kwargs: submission)
-    monkeypatch.setattr(
-        run_programbench,
-        "run_official_eval",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("eval failed")),
-    )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_programbench.py",
-            "--allow-dirty-seed",
-            "--workspace",
-            str(workspace),
-            "--instruction-file",
-            str(instruction),
-            "--container-name",
-            "pb",
-            "--instance-id",
-            "case3",
-            "--ledger-output",
-            str(output),
-            "--manifest-output",
-            str(manifest),
-            "--eval",
-        ],
-    )
-
-    with pytest.raises(RuntimeError, match="eval failed"):
-        run_programbench.main()
-    row = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
-    manifest_json = json.loads(manifest.read_text(encoding="utf-8"))
-    assert row["status"] == "failed"
-    assert row["reason_code"] == "official_eval_failed"
-    assert row["official_eval_status"] == "failed"
-    assert manifest_json["requested_task_ids"] == ["case3"]
-    assert manifest_json["extra"]["failure_reason_code"] == "official_eval_failed"
-
-
-def test_programbench_client_poll_error_keeps_container_when_task_live(tmp_path, monkeypatch):
-    """A client-side poll failure (timeout OR any transient mid-poll error) after a
-    task was submitted must NOT tear down the cleanroom container — the checkpoint
-    holds a live task_id and the next run reattaches to it. A failure with NO
-    submitted task (creation itself failed) falls to the normal teardown path."""
-    import json as _json
-
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    stopped: list[str] = []
-    monkeypatch.setattr(e2e, "pull_cleanroom_image", lambda name: {"image": name})
-    monkeypatch.setattr(e2e, "seed_workspace_from_image", lambda name, ws: {"seeded": True})
-    monkeypatch.setattr(e2e, "start_cleanroom_container",
-                        lambda *a, **k: {"preflight": {"ok": True}})
-    monkeypatch.setattr(e2e, "stop_cleanroom_container", lambda name: stopped.append(name))
-    monkeypatch.setattr(e2e, "build_ouroboros_task_body",
-                        lambda **k: {"description": "x", "metadata": {}})
-
-    cfg = e2e.InstanceRunConfig(
-        out_root=tmp_path, ouroboros_url="http://127.0.0.1:1", timeout_sec=1.0,
-        cpus="1", memory="1g", protected_paths=[], dry_run=False,
-        skip_pull=False, redo_existing=False,
-    )
-
-    def _fake_submit(reason_exc):
-        # Mirror the real submit_and_wait: it writes the checkpoint with a task_id
-        # (task submitted) BEFORE polling, then raises on the poll failure.
-        def _inner(base_url, body, *, timeout_sec, checkpoint_path):
-            Path(checkpoint_path).write_text(
-                _json.dumps({"task_id": "tsk-live", "status": "running"}), encoding="utf-8")
-            raise reason_exc
-        return _inner
-
-    # (a) timeout after submit -> kept alive, timeout reason code
-    monkeypatch.setattr(e2e, "submit_and_wait", _fake_submit(TimeoutError("did not finish")))
-    row = e2e._process_instance({"instance_id": "inst-a", "image_name": "img-a"}, cfg)
-    assert row["status"] == "failed"
-    assert row["reason_code"] == "client_poll_timeout_reattachable"
-    assert row["details"]["container_left_running"] is True
-    assert stopped == []
-
-    # (b) transient NON-timeout error after submit -> ALSO kept alive (r1 #10)
-    monkeypatch.setattr(e2e, "submit_and_wait", _fake_submit(RuntimeError("transient 502")))
-    row2 = e2e._process_instance({"instance_id": "inst-b", "image_name": "img-b"}, cfg)
-    assert row2["status"] == "failed"
-    assert row2["reason_code"] == "client_poll_error_reattachable"
-    assert stopped == []  # a live task's container must survive a transient poll error
-
-    # (c) failure with NO submitted task (checkpoint never written) -> teardown
-    def _creation_failed(*a, **k):
-        raise RuntimeError("task creation returned no id")
-
-    monkeypatch.setattr(e2e, "submit_and_wait", _creation_failed)
-    row3 = e2e._process_instance({"instance_id": "inst-c", "image_name": "img-c"}, cfg)
-    assert row3["status"] == "failed"
-    assert row3["reason_code"] == "RuntimeError"
-    assert stopped == [e2e.container_name_for_instance("inst-c", tmp_path)]
-
-
-def test_programbench_resume_skipped_rows_are_successful():
-    """A resume-only run (everything already has submission.tar.gz) must exit 0:
-    skipped rows are successful prior work for exit-code/failed_count purposes."""
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    assert e2e._row_successful({"status": "completed"})
-    assert e2e._row_successful({"status": "skipped"})
-    assert not e2e._row_successful({"status": "failed"})
-    assert not e2e._row_successful({})
-
-
-def test_programbench_second_run_reattaches_without_cleanroom_reset(tmp_path, monkeypatch):
-    """After a client_poll_timeout_reattachable row, the NEXT run must honor the
-    live checkpoint: no image pull, no workspace reseed, no container restart
-    (start would stop the namesake executor first) — straight to reattach."""
-    import json as _json
-
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    def _forbidden(*a, **k):
-        raise AssertionError("fresh cleanroom work must not run on the reattach path")
-
-    stopped: list[str] = []
-    monkeypatch.setattr(e2e, "pull_cleanroom_image", _forbidden)
-    monkeypatch.setattr(e2e, "seed_workspace_from_image", _forbidden)
-    monkeypatch.setattr(e2e, "start_cleanroom_container", _forbidden)
-    monkeypatch.setattr(e2e, "stop_cleanroom_container", lambda name: stopped.append(name))
-    monkeypatch.setattr(e2e, "build_ouroboros_task_body",
-                        lambda **k: {"description": "x", "metadata": {}})
-    monkeypatch.setattr(e2e, "ouroboros_api_request",
-                        lambda *a, **k: {"task_id": "tsk-9", "status": "running"})
-    monkeypatch.setattr(e2e, "submit_and_wait",
-                        lambda *a, **k: {"task_id": "tsk-9", "status": "completed"})
-    monkeypatch.setattr(e2e, "create_submission_tarball",
-                        lambda ws, dest, protected_paths: (dest.parent.mkdir(parents=True, exist_ok=True),
-                                                           dest.write_bytes(b"x"), dest)[-1])
-
-    cfg = e2e.InstanceRunConfig(
-        out_root=tmp_path, ouroboros_url="http://127.0.0.1:1", timeout_sec=1.0,
-        cpus="1", memory="1g", protected_paths=[], dry_run=False,
-        skip_pull=False, redo_existing=False,
-    )
-    inst_dir = tmp_path / "inst-a"
-    inst_dir.mkdir()
-    (inst_dir / e2e.TASK_CHECKPOINT_BASENAME).write_text(
-        _json.dumps({"task_id": "tsk-9", "status": "running"}), encoding="utf-8")
-
-    row = e2e._process_instance({"instance_id": "inst-a", "image_name": "img-a"}, cfg)
-    assert row["status"] == "completed"
-    assert row["details"]["harness"]["reattached_task_id"] == "tsk-9"
-    # settled result re-arms normal teardown
-    assert stopped == [e2e.container_name_for_instance("inst-a", tmp_path)]
-
-
-def test_programbench_settled_failed_checkpoint_retries_fresh(tmp_path, monkeypatch):
-    """Adversarial review r2 #5: a checkpoint naming a task that already SETTLED
-    as FAILED must NOT reattach (that replays the old failure as zero work) — the
-    resume must drop the stale checkpoint and re-solve in a fresh cleanroom."""
-    import json as _json
-
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    fresh_work: list[str] = []
-    monkeypatch.setattr(e2e, "pull_cleanroom_image", lambda img: fresh_work.append("pull") or "sha")
-    monkeypatch.setattr(e2e, "seed_workspace_from_image", lambda img, ws: fresh_work.append("seed"))
-    monkeypatch.setattr(e2e, "start_cleanroom_container",
-                        lambda *a, **k: fresh_work.append("start") or {"container": "c"})
-    monkeypatch.setattr(e2e, "stop_cleanroom_container", lambda name: None)
-    monkeypatch.setattr(e2e, "build_ouroboros_task_body",
-                        lambda **k: {"description": "x", "metadata": {}})
-    # The reattach honor-check GET returns a SETTLED-FAILED payload.
-    monkeypatch.setattr(e2e, "ouroboros_api_request",
-                        lambda *a, **k: {"task_id": "tsk-old", "status": "failed"})
-    monkeypatch.setattr(e2e, "submit_and_wait",
-                        lambda *a, **k: {"task_id": "tsk-new", "status": "completed"})
-    monkeypatch.setattr(e2e, "create_submission_tarball",
-                        lambda ws, dest, protected_paths: (dest.parent.mkdir(parents=True, exist_ok=True),
-                                                           dest.write_bytes(b"x"), dest)[-1])
-
-    cfg = e2e.InstanceRunConfig(
-        out_root=tmp_path, ouroboros_url="http://127.0.0.1:1", timeout_sec=1.0,
-        cpus="1", memory="1g", protected_paths=[], dry_run=False,
-        skip_pull=False, redo_existing=False,
-    )
-    inst_dir = tmp_path / "inst-f"
-    inst_dir.mkdir()
-    checkpoint = inst_dir / e2e.TASK_CHECKPOINT_BASENAME
-    checkpoint.write_text(_json.dumps({"task_id": "tsk-old", "status": "running"}), encoding="utf-8")
-
-    row = e2e._process_instance({"instance_id": "inst-f", "image_name": "img-f"}, cfg)
-    assert row["details"]["harness"]["reattached_task_id"] == ""  # did NOT reattach
-    assert fresh_work == ["pull", "seed", "start"]  # fresh cleanroom ran
-    assert row["status"] == "completed"
-
-
-def test_programbench_build_instruction_renders_instance_fields(tmp_path):
-    template = tmp_path / "instruction.md"
-    template.write_text("id={{instance_id}} repo={{repository}} lang={{language}} diff={{difficulty}}\n", encoding="utf-8")
-    text = build_instruction(
-        {
-            "instance_id": "foo__bar.abc123",
-            "repository": "foo/bar",
-            "language": "c",
-            "difficulty": "easy",
-        },
-        template_path=template,
-    )
-    assert "id=foo__bar.abc123" in text
-    assert "repo=foo/bar" in text
-    assert "lang=c" in text
-    assert "diff=easy" in text
-
-
-def test_programbench_cleanroom_image_ref_and_container_name():
-    assert cleanroom_image_ref("programbench/foo") == "programbench/foo:task_cleanroom_v6"
-    assert cleanroom_image_ref("programbench/foo:task_cleanroom_v6") == "programbench/foo:task_cleanroom_v6"
-    assert container_name_for_instance("abishekvashok__cmatrix.5c082c6").startswith("ouroboros-pb-")
-
-
-def test_programbench_seed_workspace_from_image(monkeypatch, tmp_path):
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    workspace = tmp_path / "workspace"
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        if cmd[:3] == ["docker", "create", "--platform"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="seed-cid\n", stderr="")
-        if cmd[:2] == ["docker", "cp"]:
-            workspace.mkdir(parents=True, exist_ok=True)
-            (workspace / "executable").write_text("bin\n", encoding="utf-8")
-            (workspace / "README.md").write_text("docs\n", encoding="utf-8")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
-    result = seed_workspace_from_image("programbench/demo", workspace)
-    assert result["seeded_from"] == "/workspace"
-    assert (workspace / "reference_executable").is_file()
-    assert not (workspace / "executable").exists()
-    if sys.platform != "win32":  # execute bit is a POSIX concept (bench runs in Linux containers)
-        assert (workspace / "reference_executable").stat().st_mode & 0o111
-    assert "/reference_executable" in (workspace / ".gitignore").read_text(encoding="utf-8")
-    assert calls[0][:4] == ["docker", "create", "--platform", "linux/amd64"]
-    assert calls[1][:2] == ["docker", "cp"]
-    assert ["docker", "rm", "-f", "seed-cid"] in calls
-
-
-def test_programbench_start_cleanroom_container_invokes_docker_run(monkeypatch, tmp_path):
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        if cmd[:2] == ["docker", "run"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="running-cid\n", stderr="")
-        if cmd[:2] == ["docker", "inspect"]:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=json.dumps([{"Config": {"Image": "programbench/demo:task_cleanroom_v6"}, "HostConfig": {"NetworkMode": "none"}}]),
-                stderr="",
-            )
-        if cmd[:3] == ["docker", "exec", "pb-demo"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
-    result = start_cleanroom_container("pb-demo", "programbench/demo", workspace, cpus="2", memory="8g")
-    run_cmd = next(cmd for cmd in calls if cmd[:2] == ["docker", "run"])
-    assert "--network" in run_cmd and "none" in run_cmd
-    assert "-v" in run_cmd
-    assert result["container_name"] == "pb-demo"
-    assert result["preflight"]["network"] == "none"
-    assert result["reference_probe"]["probe_returncode"] == 0
-
-
-def test_programbench_prepare_seeded_workspace_moves_reference_and_sets_execute_bit(tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "executable").write_bytes(b"\x7fELF")
-
-    layout = prepare_seeded_workspace(workspace)
-
-    assert layout["reference_backend_path"] == "/workspace/reference_executable"
-    assert (workspace / "reference_executable").is_file()
-    assert not (workspace / "executable").exists()
-    if sys.platform != "win32":  # execute bit is a POSIX concept (bench runs in Linux containers)
-        assert (workspace / "reference_executable").stat().st_mode & 0o111
-        assert (workspace / "reference_executable").stat().st_mode & 0o400
-    gitignore = (workspace / ".gitignore").read_text(encoding="utf-8")
-    assert "/reference_executable" in gitignore
-    assert "/executable" in gitignore
-
-
-def test_programbench_verify_reference_executable_runnable(monkeypatch):
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(adapter.subprocess, "run", fake_run)
-    result = verify_reference_executable_runnable("pb-demo")
-    assert result["probe_returncode"] == 0
-    assert calls[0][0] == "docker"
-    assert calls[0][2] == "pb-demo"
-    assert "reference_executable" in calls[0][-1]
-
-
-def test_programbench_terminal_status_reads_explicit_payload_status():
-    assert terminal_task_status({"status": "completed"}) == "completed"
-    assert terminal_task_status({"status": "failed"}) == "failed"
-    assert terminal_task_status({"status": "running"}) == ""
-    # cancel_requested is the cancel-intent latch, not the settled record.
-    assert terminal_task_status({"status": "cancel_requested"}) == ""
-    assert terminal_task_status({}) == ""
-    # A completed task with stale provider noise in reason_code stays completed
-    # (the harness must never demote it heuristically) but IS flagged as infra
-    # noise for the ledger when the axes say so.
-    assert terminal_task_status({"status": "completed", "reason_code": "provider_unavailable"}) == "completed"
-    assert classify_infra_failure({"reason_code": "llm_api_error"}) is True
-    assert classify_infra_failure({"outcome_axes": {"execution": {"status": "infra_failed"}}}) is True
-    assert classify_infra_failure({"status": "failed", "reason_code": "task_not_completed"}) is False
-
-
-def test_programbench_submit_and_wait_polls_until_terminal(monkeypatch, tmp_path):
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    calls: list[tuple[str, str]] = []
-
-    def fake_api(base_url, method, path, body=None, **kwargs):
-        calls.append((method, path))
-        if method == "POST":
-            return {"task_id": "task-123"}
-        if len(calls) == 2:
-            return {"task_id": "task-123", "status": "running"}
-        return {"task_id": "task-123", "status": "completed", "result": "done"}
-
-    monkeypatch.setattr(adapter, "ouroboros_api_request", fake_api)
-    monkeypatch.setattr(adapter.time, "sleep", lambda *_args, **_kwargs: None)
-    checkpoint = tmp_path / "checkpoint.json"
-    result = submit_and_wait(
-        "http://127.0.0.1:8765",
-        {"description": "solve"},
-        timeout_sec=30,
-        poll_interval_sec=0,
-        checkpoint_path=checkpoint,
-    )
-    assert result["status"] == "completed"
-    assert calls[0] == ("POST", "/api/tasks")
-    assert any(path.endswith("/api/tasks/task-123") for _, path in calls)
-    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
-    assert saved["task_id"] == "task-123"
-    assert saved["status"] == "completed"
-    assert saved["task_result"]["result"] == "done"
-
-
-def test_programbench_submit_and_wait_resumes_from_checkpoint_without_resubmit(monkeypatch, tmp_path):
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    checkpoint = tmp_path / "checkpoint.json"
-    checkpoint.write_text(json.dumps({"task_id": "task-999", "status": "running"}), encoding="utf-8")
-    calls: list[tuple[str, str]] = []
-
-    def fake_api(base_url, method, path, body=None, **kwargs):
-        calls.append((method, path))
-        assert method == "GET", "a live checkpoint must re-attach, never re-submit"
-        return {"task_id": "task-999", "status": "completed", "result": "done"}
-
-    monkeypatch.setattr(adapter, "ouroboros_api_request", fake_api)
-    monkeypatch.setattr(adapter.time, "sleep", lambda *_args, **_kwargs: None)
-    result = submit_and_wait(
-        "http://127.0.0.1:8765",
-        {"description": "solve"},
-        timeout_sec=30,
-        poll_interval_sec=0,
-        checkpoint_path=checkpoint,
-    )
-    assert result["status"] == "completed"
-    assert calls == [("GET", "/api/tasks/task-999")]
-
-
-def test_programbench_submit_and_wait_leaves_an_absent_task_to_its_caller(monkeypatch, tmp_path):
-    """Only the caller can rebuild the work folder, so the checkpoint stays and nothing is sent again."""
-    import devtools.benchmarks.programbench.programbench_adapter as adapter
-
-    checkpoint = tmp_path / "checkpoint.json"
-    checkpoint.write_text(json.dumps({"task_id": "task-gone", "status": "running"}), encoding="utf-8")
-    calls: list[tuple[str, str]] = []
-
-    def fake_api(base_url, method, path, body=None, **kwargs):
-        calls.append((method, path))
-        raise adapter.TaskNotFound(f"Ouroboros API {method} {path} failed (404): task not found")
-
-    monkeypatch.setattr(adapter, "ouroboros_api_request", fake_api)
-    with pytest.raises(adapter.TaskNotFound):
-        submit_and_wait(
-            "http://127.0.0.1:8765",
-            {"description": "solve"},
-            timeout_sec=30,
-            poll_interval_sec=0,
-            checkpoint_path=checkpoint,
-        )
-    assert calls == [("GET", "/api/tasks/task-gone")]
-    assert json.loads(checkpoint.read_text(encoding="utf-8"))["task_id"] == "task-gone"
-
-
 # Registry-derived so a newly registered provider can never leak ambient routing.
 from ouroboros.provider_models import PROVIDER_CREDENTIAL_GROUPS as _CRED_GROUPS
 
 _PROVIDER_ROUTE_ENV_KEYS = tuple(
     key for group in _CRED_GROUPS.values() for key in group
 )
-
-
-def _scrub_model_route_env(monkeypatch):
-    from devtools.benchmarks.common.manifests import MODEL_SLOT_KEYS
-
-    for key in (*_PROVIDER_ROUTE_ENV_KEYS, *MODEL_SLOT_KEYS, "OUROBOROS_CONNECTIONS"):
-        monkeypatch.delenv(key, raising=False)
-
-
-def test_programbench_model_preflight_rejects_legacy_ids_on_direct_route(tmp_path, monkeypatch):
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
-    _scrub_model_route_env(monkeypatch)
-    settings = tmp_path / "settings.json"
-    settings.write_text(
-        json.dumps({"OPENAI_API_KEY": "test-key", "OUROBOROS_MODEL": "openai/gpt-5.5-mini"}),
-        encoding="utf-8",
-    )
-    with pytest.raises(SystemExit, match="openai::gpt-5.5-mini"):
-        preflight_model_slots(settings)
-
-
-def test_programbench_model_preflight_keeps_openrouter_ids_and_checks_solve_model(tmp_path, monkeypatch):
-    from devtools.benchmarks.common.model_slots import single_model_subagents_setting
-    from devtools.benchmarks.programbench.run_programbench_e2e import preflight_model_slots
-
-    _scrub_model_route_env(monkeypatch)
-    settings = tmp_path / "settings.json"
-    settings.write_text(
-        json.dumps(
-            {
-                "OPENROUTER_API_KEY": "test-key",
-                "OUROBOROS_MODEL": "openai/gpt-5.5-mini",
-                "OUROBOROS_SUBAGENTS": single_model_subagents_setting("openai/gpt-5.5-mini", review_slots=2, review_delivery="packet"),
-            }
-        ),
-        encoding="utf-8",
-    )
-    # provider/model is the canonical OpenRouter form: no rewrite, no error.
-    slots = preflight_model_slots(settings, solve_model="openai/gpt-5.5-mini")
-    assert slots["OUROBOROS_MODEL"] == "openai/gpt-5.5-mini"
-    assert "OUROBOROS_REVIEW_MODELS" not in slots
-    with pytest.raises(SystemExit, match="does not match settings OUROBOROS_MODEL"):
-        preflight_model_slots(settings, solve_model="anthropic/claude-sonnet-4.6")
 
 
 def test_swe_verified_preset_uses_official_dataset_name():
@@ -1679,9 +874,10 @@ def test_terminal_bench_harbor_adapter_is_optional_import():
 
 
 def test_terminal_bench_harbor_adapter_reads_canonical_version(tmp_path, monkeypatch):
+    import devtools.benchmarks.harbor_agent.agent as harbor_agent
     import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
 
-    monkeypatch.setattr(tb_agent, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(harbor_agent, "repo_root", lambda: tmp_path)
     (tmp_path / "VERSION").write_text("6.64.2\n", encoding="utf-8")
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path / "logs")
 
@@ -1718,7 +914,6 @@ def test_terminal_bench_harbor_context_uses_physical_metrics(tmp_path, monkeypat
     for name in (
         "_network_preflight",
         "_resolve_workspace_dir",
-        "_ensure_workspace_git_root",
         "_start_server",
         "_capture_current_task_summary",
         "_stop_server",
@@ -1742,7 +937,7 @@ def test_terminal_bench_harbor_context_uses_physical_metrics(tmp_path, monkeypat
 
 
 def test_terminal_bench_adapter_does_not_commit_target_workspace():
-    adapter = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "harbor_installed_agent.py").read_text(encoding="utf-8")
+    adapter = (REPO_ROOT / "devtools" / "benchmarks" / "harbor_agent" / "container_task_runner.py").read_text(encoding="utf-8")
     assert "git add -A" not in adapter
     assert "git commit --allow-empty" not in adapter
 
@@ -1786,7 +981,7 @@ def test_terminal_bench_adapter_defaults_to_auto_acceptance_review(tmp_path):
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path)
     env = agent._container_env()
     assert env["OUROBOROS_TASK_REVIEW_MODE"] == "auto"
-    assert env["OUROBOROS_MODEL_LIGHT"] == "google/gemini-3.5-flash"
+    assert "OUROBOROS_MODEL_LIGHT" not in env, "a run that names no model gets the product's own"
 
     agent = tb_agent.OuroborosTerminalBenchAgent(
         logs_dir=tmp_path,
@@ -1804,7 +999,7 @@ def test_terminal_bench_adapter_defaults_to_auto_acceptance_review(tmp_path):
 
 
 def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
-    import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
+    import devtools.benchmarks.harbor_agent.source_copy as source_copy
 
     source = tmp_path / "source"
     target = tmp_path / "target"
@@ -1834,7 +1029,7 @@ def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
     (source / "python-standalone").mkdir()
     (source / "python-standalone" / "python").write_text("binary\n", encoding="utf-8")
 
-    tb_agent._copy_clean_source(source, target)
+    source_copy.copy_clean_source(source, target)
 
     assert (target / "module.py").exists()
     for name in (*secret_names, "cert.pem", "python-standalone"):
@@ -1842,16 +1037,16 @@ def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
 
 
 def test_terminal_bench_source_provenance_hashes_copied_tree(tmp_path):
-    import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
+    import devtools.benchmarks.harbor_agent.source_copy as source_copy
 
     source = tmp_path / "source"
     clean = tmp_path / "clean"
     source.mkdir()
     (source / "module.py").write_text("print('v1')\n", encoding="utf-8")
     (source / "untracked.txt").write_text("copied\n", encoding="utf-8")
-    tb_agent._copy_clean_source(source, clean)
+    source_copy.copy_clean_source(source, clean)
 
-    provenance = tb_agent._source_copy_provenance(source, clean)
+    provenance = source_copy.source_copy_provenance(source, clean)
 
     assert provenance["copy_policy"]["secret_shaped_file_copy_allowed"] is False
     assert provenance["copied_tree"]["files"] == 2
@@ -1872,7 +1067,7 @@ def test_terminal_bench_network_preflight_uses_configured_provider(tmp_path, mon
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -1966,11 +1161,8 @@ def test_terminal_bench_openrouter_preflight_admits_an_uncapped_key(tmp_path, mo
 
 
 def test_run_ouroboros_task_terminal_nonzero_exit_is_not_interruption(tmp_path):
-    """The in-container runner exits 2 to SIGNAL a terminal infra_failed result; that is a real
-    terminal task outcome (status completed/failed), NOT a Harbor wall-clock interruption.
-    _run_ouroboros_task must RETURN such a summary (so run() sets reached_terminal_result=True and
-    the captured summary is not mislabeled captured_after_cancellation). A nonzero exit with NO
-    terminal summary (a genuine runner crash) still raises."""
+    """The runner exits 2 to signal a terminal infra_failed result: the task's real outcome, not Harbor's
+    interruption, so it is returned. A nonzero exit without a terminal summary is a crash and raises."""
     import asyncio
     from types import SimpleNamespace
     import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
@@ -1980,6 +1172,9 @@ def test_run_ouroboros_task_terminal_nonzero_exit_is_not_interruption(tmp_path):
     class _Env:
         def __init__(self, return_code, stdout):
             self._rc, self._out = return_code, stdout
+
+        async def upload_file(self, *_args):
+            pass
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             return SimpleNamespace(return_code=self._rc, stdout=self._out, stderr="")
@@ -2019,7 +1214,7 @@ def test_terminal_bench_network_preflight_supports_openai_compatible(tmp_path, m
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -2061,7 +1256,7 @@ def test_terminal_bench_adapter_forwards_gigachat_and_preflights_direct_provider
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -2099,11 +1294,14 @@ def test_terminal_bench_adapter_refuses_container_secret_injection_by_default(tm
         agent._enforce_container_secret_policy(injected)
 
 
-def test_terminal_bench_task_body_uses_top_level_actor_id():
-    runner = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
-    assert '"actor_id": "harbor-terminal-bench"' in runner
-    assert '"metadata": {"source": "terminal-bench", "delegation_role": "root"}' in runner
-    assert '"metadata": {"actor_id": "harbor-terminal-bench"' not in runner
+def test_terminal_bench_task_body_uses_top_level_actor_id(tmp_path):
+    from devtools.benchmarks.harbor_agent.container_task_runner import build_task_body
+    from devtools.benchmarks.terminal_bench.harbor_installed_agent import OuroborosTerminalBenchAgent
+
+    agent = OuroborosTerminalBenchAgent(logs_dir=tmp_path)
+    body = build_task_body("Do it.", {"workspace_dir": "/app", "task_fields": agent.task_fields})
+    assert (body["actor_id"], body["source"]) == ("harbor-terminal-bench", "terminal-bench")
+    assert body["metadata"] == {"source": "terminal-bench", "delegation_role": "root"}
 
 
 @pytest.mark.skipif(not _BASH_CAPTURE_AVAILABLE, reason="capture_patch.sh is a POSIX shell helper; Python wrappers are covered separately")
@@ -2569,6 +1767,16 @@ def test_terminal_bench_smoke_writes_manifest_and_planned_ledger(tmp_path, monke
     assert all(row["official_eval_status"] == "not_run" for row in rows)
 
 
+#: Terminal-Bench 2.1 through the smoke launcher; test_tb41.py has 4.1, which is counted by the disclosure ledger.
+_TB21 = ("--dataset", "terminal-bench/terminal-bench-2-1")
+
+
+def _instead_of_harbor(monkeypatch, launcher, run):
+    """``run(cmd, cwd=..., env=...)`` instead of Harbor and of any other command that the launcher starts."""
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher, "run_harbor", lambda cmd, **options: run(cmd, **options).returncode)
+
+
 def _write_harbor_smoke_job(
     job_dir: Path,
     trials: list[tuple[str, str, float | None, str | None]],
@@ -2733,10 +1941,10 @@ def test_terminal_bench_smoke_selects_only_its_own_job_result(
             _write_harbor_smoke_job(run_root / job_name, [("synthetic-org/task-a", "task-a__own2222", 0.0, None)])
         return subprocess.CompletedProcess(cmd, harbor_exit)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys, "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--execute"],
     )
 
@@ -2775,7 +1983,7 @@ def test_terminal_bench_smoke_links_rows_to_per_invocation_manifest(tmp_path, mo
         _write_harbor_smoke_job(job_dir, [("synthetic-org/task-a", "task-a__aa11bb2", reward, None)])
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     ledgers = [run_root / "idx-1.jsonl", run_root / "idx-2.jsonl"]
     for flag, ledger in (("--force-build", ledgers[0]), ("--no-force-build", ledgers[1])):
         monkeypatch.setattr(sys, "argv", [
@@ -2826,9 +2034,9 @@ def test_terminal_bench_smoke_repeated_attempts_mixed_and_unscored(tmp_path, mon
             _write_harbor_smoke_job(root / cmd[cmd.index("--job-name") + 1], trials)
             return subprocess.CompletedProcess(cmd, 0)
 
-        monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+        _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
         monkeypatch.setattr(sys, "argv", [
-            "run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(root),
+            "run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(root),
             "--task", "synthetic-org/task-a", "-k", "2", "--execute",
         ])
         rc = harbor_smoke.main()
@@ -2875,7 +2083,7 @@ def test_terminal_bench_explicit_execute_uses_requested_denominator(tmp_path, mo
         ])
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -2902,11 +2110,11 @@ def test_terminal_bench_explicit_execute_rejects_unexpected_observed_task(tmp_pa
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--execute"],
     )
 
@@ -2930,11 +2138,11 @@ def test_terminal_bench_explicit_execute_rejects_missing_requested_task(tmp_path
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--task", "synthetic-org/task-b", "--execute"],
     )
 
@@ -2957,7 +2165,7 @@ def test_terminal_bench_execute_fails_closed_on_unparseable_harbor_result(tmp_pa
         result.write_text(json.dumps({"unexpected": "shape"}), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root), "--execute"])
 
     assert harbor_smoke.main() == 2
@@ -2979,8 +2187,8 @@ def test_terminal_bench_execute_fails_closed_on_partial_deterministic_result(tmp
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root), "--n-tasks", "2", "--execute"])
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
+    monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root), "--n-tasks", "2", "--execute"])
 
     assert harbor_smoke.main() == 2
     rows = [json.loads(line) for line in (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -2997,7 +2205,7 @@ def test_terminal_bench_execute_writes_ledger_when_harbor_invocation_fails(tmp_p
     def fake_run(cmd, cwd=None, env=None):
         raise FileNotFoundError("harbor missing")
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -3343,12 +2551,15 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
 
     class FakeResult:
         return_code = 0
-        stdout = '{"return_code": 0}\n'
+        stdout = json.dumps({"return_code": 0, "dir": "/tmp/ws'; touch /tmp/pwn; echo '"}) + "\n"
         stderr = ""
 
     class FakeEnvironment:
         def __init__(self):
             self.calls = []
+
+        async def upload_file(self, *_args):
+            pass
 
         async def exec(self, **kwargs):
             self.calls.append(kwargs)
@@ -3359,23 +2570,18 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
     environment = FakeEnvironment()
 
     asyncio.run(agent._resolve_workspace_dir(environment))
-    asyncio.run(agent._ensure_workspace_git_root(environment))
+    assert environment.calls[0]["command"].endswith(f" workspace --git init -- {shlex.quote(hostile)}")
     summary = asyncio.run(agent._run_ouroboros_task(environment, {}))
 
     assert summary["return_code"] == 0
-    quoted = shlex.quote(hostile)
-    assert environment.calls[0]["command"] == f"test -d {quoted}"
-    git_command = environment.calls[1]["command"]
-    assert f"workspace_dir={quoted}" in git_command
-    assert "cd \"$workspace_dir\"" in git_command
     runner_command = environment.calls[-1]["command"]
     assert "container_task_runner.py run" in runner_command
     assert hostile not in runner_command.splitlines()[-1]  # never shell-interpolated onto the runner command line
     runner_cfg = json.loads((tmp_path / "runner-config.json").read_text(encoding="utf-8"))
     assert runner_cfg["workspace_dir"] == hostile
     assert 880 <= runner_cfg["task_timeout"] <= 885  # 900 - _DEADLINE_SAFETY_SEC (15)
-    runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
-    assert '"service_teardown": "keep"' in runner_src
+    runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "harbor_agent" / "container_task_runner.py").read_text(encoding="utf-8")
+    assert agent.task_fields["service_teardown"] == "keep"
     assert 'task_body["timeout_sec"] = task_timeout' in runner_src
     compile(runner_src, "container_task_runner.py", "exec")
 
@@ -3550,7 +2756,7 @@ def test_run_tb_image_build_choice_is_the_same_in_preview_and_execution(
         }), encoding="utf-8")
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, write_trial, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, write_trial, unexpected))
     argvs, configs = {}, {}
     for mode, extra in (("preview", []), ("execute", ["--execute"])):
         root = tmp_path / mode
@@ -3620,7 +2826,7 @@ def test_terminal_bench_smoke_image_build_choice_is_the_same_in_preview_and_exec
         return [token.replace(job_name, "<job>") for token in _without_root(cmd, root)]
 
     calls, unexpected = [], []
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", _fake_harbor(calls, write_result, unexpected))
+    _instead_of_harbor(monkeypatch, harbor_smoke, _fake_harbor(calls, write_result, unexpected))
     argvs, job_names = {}, {}
     for mode, extra in (("preview", []), ("execute", ["--execute"])):
         root = tmp_path / mode
@@ -3752,7 +2958,7 @@ def test_run_tb_reads_only_its_own_harbor_job(
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     root = (tmp_path / "run").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     for job, reward in before.items():
         _harbor_job_trial(jobs / job, reward)
     base_args = []
@@ -3778,7 +2984,7 @@ def test_run_tb_reads_only_its_own_harbor_job(
         return harbor_exit
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert run_tb.main([
         "--model", "example/model", "--k", "1", "--allow-low-k", "--allow-dirty-seed",
         "--harbor-bin", "fake-harbor", "--task", "sample-task", "--run-root", str(root),
@@ -3841,7 +3047,7 @@ def test_run_tb_harbor_job_dir_boundary_and_pre_dispatch_refusal(tmp_path, monke
     settings.write_text("{}", encoding="utf-8")
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: (_ for _ in ()).throw(AssertionError("probed")))
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, lambda _argv: 0, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, lambda _argv: 0, unexpected))
     for idx, bad in enumerate((None, "sub/..", "../outside")):
         root = tmp_path / f"refused-{idx}"
         base = tmp_path / f"bad-{idx}.json"
@@ -3874,7 +3080,7 @@ def test_run_tb_refuses_to_restart_named_harbor_job_in_a_new_model_directory(
 
     root = tmp_path / "run"
     submission = tmp_path / "submission"
-    models = submission / "submissions" / "terminal-bench" / "2.1"
+    models = submission / "submissions" / "terminal-bench" / "4.1.0"
     job_name = "saved/named-job"
     old_job = models / old_component / "job" / job_name
     _harbor_job_trial(old_job, 1.0)
@@ -3897,7 +3103,7 @@ def test_run_tb_refuses_to_restart_named_harbor_job_in_a_new_model_directory(
     base.write_text(json.dumps({"job_name": job_name}), encoding="utf-8")
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: "fake-harbor 0.0.0")
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, lambda _argv: 0, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, lambda _argv: 0, unexpected))
 
     with monkeypatch.context() as fs:
         if denied:
@@ -3968,7 +3174,7 @@ def test_run_tb_counts_only_new_or_changed_trials_of_a_resumed_named_job(
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     root = (tmp_path / "run").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     job = jobs if job_name in ("", ".") else jobs / job_name
 
     def write_entry(trial, reward):
@@ -4015,7 +3221,7 @@ def test_run_tb_counts_only_new_or_changed_trials_of_a_resumed_named_job(
         return harbor_exit
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert run_tb.main([
         "--model", "example/model", "--k", "5", "--allow-dirty-seed",
         "--harbor-bin", "fake-harbor", "--task", "sample-task", "--run-root", str(root),
@@ -4080,7 +3286,7 @@ def test_run_tb_named_job_never_claims_leaderboard_valid_and_preview_is_not_resu
 
     # Explicit name: plant a sibling job dir and an empty dir — neither is a resume.
     root = (tmp_path / "named").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     _harbor_job_trial(jobs / "sibling-job", 1.0)
     (jobs / "sibling-job" / "result.json").write_text(json.dumps({"stats": {"evals": {}}}), encoding="utf-8")
     own_dir = jobs if job_name == "." else jobs / job_name
@@ -4111,7 +3317,7 @@ def test_run_tb_named_job_never_claims_leaderboard_valid_and_preview_is_not_resu
     def write_trial(_argv):
         _harbor_job_trial(own_dir, 1.0, "sample-task__1")
 
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, write_trial, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, write_trial, unexpected))
     assert run_tb.main([*common, "--execute"]) == 0
     assert unexpected == [] and len(calls) == 1 and "--no-force-build" in calls[0]
     executed = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
@@ -4151,7 +3357,7 @@ def test_run_tb_dispatches_the_job_config_its_own_command_names(tmp_path, monkey
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     monkeypatch.chdir(tmp_path)  # no --run-root: all overlapping launches use the default one under here
-    run_root = (tmp_path / "tb21_ouroboros_run").resolve()
+    run_root = (tmp_path / "tb41_ouroboros_run").resolve()
 
     def launch(force_build, *extra):
         base = tmp_path / f"base-{str(force_build).lower()}.json"
@@ -4183,7 +3389,7 @@ def test_run_tb_dispatches_the_job_config_its_own_command_names(tmp_path, monkey
 
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", harbor_version)
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert launch(True, "--execute") == 0
     assert overlapping == ["started", 0] and unexpected == [] and len(calls) == 2
 
@@ -4361,7 +3567,7 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert set(_WEB_TOOLS) <= set(allowing._disabled_tools())
     allowing.disable_agent_web = False
     assert allowing._disabled_tools() == ["claude_code_edit"]
-    assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 15
+    assert agent.deadline_safety_sec == 15
     assert OuroborosTerminalBenchAgent._FINALIZATION_GRACE_SEC == 15
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"
@@ -4738,38 +3944,6 @@ def test_gaia_distinct_same_basename_declarations_both_stage(tmp_path, monkeypat
     assert contents == [b"/shared_files/a/doc.pdf", b"/shared_files/b/doc.pdf"]
 
 
-def test_programbench_submission_tarball_contract(tmp_path):
-    """v6.74.4 (codex finding 1): the instruction's submission model must match
-    the exporter — uncommitted source ships from the LIVE tree; .git, root
-    binaries and build/cache noise do not."""
-    import tarfile
-
-    from devtools.benchmarks.programbench.programbench_adapter import (
-        create_submission_tarball,
-    )
-
-    ws = tmp_path / "ws"
-    (ws / ".git").mkdir(parents=True)
-    (ws / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
-    (ws / "build").mkdir()
-    (ws / "build" / "obj.o").write_text("obj")
-    (ws / "figlet_clone.c").write_text("int main(void){return 0;}\n")  # uncommitted source
-    (ws / ".ouroboros").mkdir()
-    (ws / ".ouroboros" / "required.h").write_text("#define X 1\n")
-    (ws / "compile.sh").write_text("#!/bin/sh\ncc figlet_clone.c -o executable\n")
-    (ws / "executable").write_text("bin")
-    (ws / "reference_executable").write_text("refbin")
-    (ws / "probe.log").write_text("log")
-    out = create_submission_tarball(ws, tmp_path / "sub.tar.gz")
-    with tarfile.open(out) as tar:
-        names = set(tar.getnames())
-    assert "figlet_clone.c" in names and "compile.sh" in names
-    assert not any(n == "executable" or n == "reference_executable" for n in names)
-    assert not any(n.startswith(".git") or n.startswith("build") for n in names)
-    assert not any(n.startswith(".ouroboros") for n in names)
-    assert "probe.log" not in names
-
-
 # --------------------------------------------------------------------------------------
 # v6.75.0 (P1) — run provenance: clean seed, runtime attestation, tri-state grading,
 # append-only ledger, atomic sidecars, authoritative key headroom.
@@ -4906,7 +4080,6 @@ def test_benchmark_manifests_module_stays_stdlib_only_at_import():
     for module in (
         "devtools.benchmarks.common.manifests",
         "devtools.benchmarks.programbench.run_programbench",
-        "devtools.benchmarks.programbench.run_programbench_e2e",
         "devtools.benchmarks.swe_bench.swebench_predictions",
         "devtools.benchmarks.swe_bench_pro.pro_predictions",
         "devtools.benchmarks.harness_bench_fast.run_harness_bench_fast",
@@ -5096,7 +4269,6 @@ def test_runtime_attestation_is_wired_into_url_attaching_readiness_paths():
     wired = {
         # shared readiness seam: every IsolatedServer driver (evolve_smoke + CLB host engine)
         bench / "common" / "server_runner.py": "runtime_attestation(self.base_url, self.clone)",
-        bench / "programbench" / "run_programbench_e2e.py": "runtime_attestation(str(args.ouroboros_url), repo_dir)",
         # OSWorld: the step loop attests inside `_preflight`, the cu_bridge before its first
         # POST /api/tasks, and the preflight-only skeleton alongside its reachability probes.
         bench / "osworld" / "run_step_agent.py": "runtime_attestation(config.ouroboros_url, config.repo_dir)",
@@ -5207,99 +4379,6 @@ def test_swe_pro_grade_ungraded_covers_unparseable_and_empty_requirements(tmp_pa
         odd.write_text(json.dumps(payload), encoding="utf-8")
         verdict, reason, column = instance_verdict(odd, {"FAIL_TO_PASS": ["t1"]})
         assert verdict == "ungraded" and reason.startswith("output_unparseable") and column == "-"
-
-
-def _write_programbench_actor_settings(_e2e, path):
-    from devtools.benchmarks.common.model_slots import pin_single_model
-
-    model = "openai/gpt-5.5"
-    payload = {}
-    pin_single_model(model, review_delivery="packet", target=payload)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    return payload
-
-
-def test_programbench_e2e_ledger_is_append_only_and_manifest_is_written_first(tmp_path, monkeypatch):
-    """ProgramBench records target-bound manifests before append-only instance rows."""
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    run_root = tmp_path / "pb-run"
-    settings = tmp_path / "settings.json"
-    target_settings = _write_programbench_actor_settings(e2e, settings)
-    instances = [{"instance_id": "inst-a", "image_name": "img-a"}, {"instance_id": "inst-b", "image_name": "img-b"}]
-    monkeypatch.setattr(e2e, "_load_instances", lambda **_k: list(instances))
-    monkeypatch.setattr(e2e, "runtime_attestation", lambda url, repo: {"ok": True, "runtime_version": "6.75.0"})
-    monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
-    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: run_root)
-
-    seen: list[str] = []
-
-    def _fake_process(instance, cfg):
-        seen.append(str(instance["instance_id"]))
-        if len(seen) == 2:
-            lines = (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()
-            assert [json.loads(line)["instance_id"] for line in lines] == ["inst-a"]
-            gate = json.loads((run_root / "run_manifest.json").read_text(encoding="utf-8"))["seed_gate"]
-            assert set(gate) >= {"ok", "reason", "require_clean", "allow_dirty_seed", "dirty", "git_available"}
-            assert gate["require_clean"] is False and gate["allow_dirty_seed"] is True
-            assert gate["ok"] is (not gate["reason"])
-        return e2e.task_result_row(
-            benchmark="programbench", instance_id=str(instance["instance_id"]),
-            status="completed", reason_code="submission_prepared",
-        )
-
-    monkeypatch.setattr(e2e, "_process_instance", _fake_process)
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_programbench_e2e.py", "--allow-dirty-seed", "--settings-path", str(settings),
-         "--ouroboros-url", "http://127.0.0.1:9"],
-    )
-
-    assert e2e.main() == 0
-    rows = [json.loads(line) for line in (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["instance_id"] for row in rows] == ["inst-a", "inst-b"]
-
-    # A resume APPENDS; readers dedup by instance_id with the last row winning.
-    monkeypatch.setattr(e2e, "_load_instances", lambda **_k: [instances[1]])
-    monkeypatch.setattr(e2e, "_process_instance", lambda instance, cfg: e2e.task_result_row(
-        benchmark="programbench", instance_id="inst-b", status="failed", reason_code="task_not_completed"))
-    assert e2e.main() == 1
-    rows = [json.loads(line) for line in (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["instance_id"] for row in rows] == ["inst-a", "inst-b", "inst-b"]
-    latest = {row["instance_id"]: row for row in rows}
-    assert latest["inst-b"]["status"] == "failed"
-    assert latest["inst-a"]["status"] == "completed"
-
-    # Every processed row reached BOTH ledgers, which is the contract programbench/README.md
-    # states without qualification.
-    for iid in ("inst-a", "inst-b"):
-        per_instance = (run_root / iid / "result_index.jsonl").read_text(encoding="utf-8").splitlines()
-        assert [json.loads(line)["instance_id"] for line in per_instance] == [iid] * len(per_instance)
-
-    # ... and so does a SKIP row. A resume narrows the work, never the ledger: the instance that
-    # is skipped because it already has a submission gets its skip event appended at the run root
-    # AND in its own directory. Only the run root was written, so a resumed instance's own history
-    # silently omitted the resume while the README claimed both locations.
-    submission = run_root / "inst-a" / "submission.tar.gz"
-    submission.write_bytes(b"tarball")
-    root_before = len((run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines())
-    instance_before = len((run_root / "inst-a" / "result_index.jsonl").read_text(encoding="utf-8").splitlines())
-    monkeypatch.setattr(e2e, "_load_instances", lambda **_k: list(instances))
-    monkeypatch.setattr(e2e, "_process_instance", lambda instance, cfg: e2e.task_result_row(
-        benchmark="programbench", instance_id=str(instance["instance_id"]),
-        status="completed", reason_code="submission_prepared"))
-    assert e2e.main() == 0
-
-    root_rows = [json.loads(line) for line in
-                 (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
-    instance_rows = [json.loads(line) for line in
-                     (run_root / "inst-a" / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert len(root_rows) == root_before + 2          # inst-a skipped + inst-b processed
-    assert len(instance_rows) == instance_before + 1
-    assert instance_rows[-1]["status"] == "skipped"
-    assert instance_rows[-1]["reason_code"] == "skipped_existing_submission"
-    assert instance_rows[-1] == next(r for r in root_rows if r["status"] == "skipped")
 
 
 def test_harness_bench_fast_manifest_is_durable_and_records_the_final_outcome(tmp_path, monkeypatch):
@@ -6373,77 +5452,6 @@ def test_runtime_attestation_decides_commit_availability_before_skew(tmp_path, m
     assert skewed["reason"] == "runtime_skew" and skewed["overridden"] is True
 
 
-def test_programbench_launcher_records_a_typed_outcome_on_its_failure_path(tmp_path, monkeypatch):
-    """Failure path of the per-instance ProgramBench launcher: it only ever wrote
-    `failure_reason_code`, so its manifest still claimed the run was `started` after it died."""
-    from devtools.benchmarks.programbench import run_programbench as pb
-
-    out_root = tmp_path / "pb"
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    instruction = tmp_path / "task.txt"
-    instruction.write_text("do it", encoding="utf-8")
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(pb, "run_root", lambda *_a, **_k: out_root)
-
-    def _boom(container_name):
-        raise RuntimeError("cleanroom container is not running")
-
-    monkeypatch.setattr(pb, "preflight_cleanroom_container", _boom)
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_programbench.py", "--workspace", str(workspace), "--instruction-file",
-         str(instruction), "--container-name", "c", "--instance-id", "inst-a",
-         "--settings-path", str(settings), "--allow-dirty-seed"],
-    )
-    with pytest.raises(RuntimeError, match="cleanroom container is not running"):
-        pb.main()
-
-    extra = json.loads((out_root / "inst-a" / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
-    assert extra["outcome"] == "blocked"
-    assert extra["exit_code"] == 1
-    assert extra["refusal"]["stage"] == "cleanroom_preflight_failed"
-    assert extra["error"]["type"] == "RuntimeError"
-    assert extra["failure_reason_code"] == "cleanroom_preflight_failed"
-
-
-def test_programbench_e2e_records_a_typed_outcome_on_its_failure_paths(tmp_path, monkeypatch):
-    """Failure paths of the biggest spender: a completed run whose instances failed gets a NAMED
-    outcome (not just exit 1), and an instance that RAISES leaves `crashed`, never `started`."""
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    out_root = tmp_path / "pb-e2e"
-    settings = tmp_path / "settings.json"
-    target_settings = _write_programbench_actor_settings(e2e, settings)
-    monkeypatch.setattr(e2e, "_load_instances",
-                        lambda **_k: [{"instance_id": "inst-a", "image_name": "img-a"}])
-    monkeypatch.setattr(e2e, "runtime_attestation", lambda url, repo: {"ok": True})
-    monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
-    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out_root)
-    monkeypatch.setattr(e2e, "_process_instance", lambda instance, cfg: e2e.task_result_row(
-        benchmark="programbench", instance_id="inst-a", status="failed",
-        reason_code="task_not_completed"))
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_programbench_e2e.py", "--allow-dirty-seed", "--settings-path", str(settings),
-         "--ouroboros-url", "http://127.0.0.1:9"],
-    )
-    assert e2e.main() == 1
-    extra = json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
-    assert extra["outcome"] == "instances_failed" and extra["exit_code"] == 1
-
-    def _boom(instance, cfg):
-        raise RuntimeError("docker exec died")
-
-    monkeypatch.setattr(e2e, "_process_instance", _boom)
-    with pytest.raises(RuntimeError, match="docker exec died"):
-        e2e.main()
-    extra = json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
-    assert extra["outcome"] == "crashed" and extra["error"]["type"] == "RuntimeError"
-
-
 def test_swebench_predictions_records_a_typed_outcome_when_it_stops_on_an_error(tmp_path, monkeypatch):
     """Failure path of the SWE-bench predictions launcher: it re-raises the first instance error,
     which used to escape with the manifest's `outcome` never written at all."""
@@ -6524,85 +5532,6 @@ def test_harness_bench_fast_records_a_crash_instead_of_leaving_started(tmp_path,
     assert extra["error"]["type"] == "FileNotFoundError"
 
 
-def test_programbench_e2e_persists_the_manifest_when_attestation_refuses(tmp_path, monkeypatch, capsys):
-    """A runtime-attestation refusal must leave the seed-admission manifest ON DISK.
-
-    Attestation used to be evaluated inside `admit_benchmark_run(...)`'s argument list, and Python
-    evaluates arguments before entering the callee — so `runtime_unreachable` /
-    `commit_unavailable` / `runtime_skew` raised with no `run_manifest.json` written at all,
-    defeating the durable-refusal contract by evaluation order alone.
-    """
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    out_root = tmp_path / "pb-attest"
-    settings = tmp_path / "settings.json"
-    target_settings = _write_programbench_actor_settings(e2e, settings)
-    monkeypatch.setattr(e2e, "_load_instances",
-                        lambda **_k: [{"instance_id": "inst-a", "image_name": "img-a"}])
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out_root)
-    monkeypatch.setattr(e2e, "ouroboros_api_request", lambda *_a, **_k: target_settings)
-    monkeypatch.setattr(e2e, "served_profile", lambda *_a, **_k: {"available": True, "refuse": []})
-
-    from devtools.benchmarks.common.manifests import RuntimeAttestationRefused
-
-    record = {"schema": "ouroboros.benchmark.runtime_attestation.v1",
-              "reason": "runtime_unreachable", "ok": False, "runtime_version": "",
-              "repo_head": "a" * 40, "repo_version": "6.75.0", "override_set": False,
-              "http_error": "OSError: connection refused"}
-
-    def _refuse(url, repo):
-        raise RuntimeAttestationRefused(
-            "runtime attestation failed reason=runtime_unreachable", record)
-
-    monkeypatch.setattr(e2e, "runtime_attestation", _refuse)
-    # An instance stand-in that must NEVER be reached: the refusal precedes all spend.
-    monkeypatch.setattr(e2e, "_process_instance",
-                        lambda instance, cfg: pytest.fail("an instance ran after the refusal"))
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_programbench_e2e.py", "--allow-dirty-seed", "--settings-path", str(settings),
-         "--ouroboros-url", "http://127.0.0.1:9"],
-    )
-    # RETURNS the recorded code. It used to re-raise, which exits the process with status 1 while
-    # the manifest said 3 — the record and reality disagreeing (see
-    # test_migrated_launcher_exit_status_matches_the_recorded_exit_code).
-    assert e2e.main() == 3
-    assert "reason=runtime_unreachable" in capsys.readouterr().err
-
-    manifest = json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8"))
-    # The seed gate's SHAPE is on disk (never its verdict: `ok` mirrors the ambient checkout).
-    assert set(manifest["seed_gate"]) >= {"ok", "reason", "require_clean", "allow_dirty_seed"}
-    assert manifest["seed_gate"]["require_clean"] is False
-    assert manifest["seed_gate"]["ok"] is (not manifest["seed_gate"]["reason"])
-    extra = manifest["extra"]
-    assert extra["outcome"] == "refused"
-    assert extra["exit_code"] == 3
-    # The EXACT typed reason, not a generic message: the helper builds the record and the launcher
-    # persists it, so the manifest keeps the facts the provenance contract exists to preserve.
-    assert extra["refusal"] == {"stage": "runtime_attestation", "exit_code": 3,
-                                "reason": "runtime_unreachable"}
-    assert extra["runtime_attestation"]["reason"] == "runtime_unreachable"
-    assert extra["runtime_attestation"]["runtime_version"] == ""
-    assert extra["runtime_attestation"]["repo_head"] == "a" * 40
-    assert extra["runtime_attestation"]["repo_version"] == "6.75.0"
-    # No `error` key: nothing escaped, because the refusal is RETURNED. The record is the report.
-    assert "error" not in extra
-
-    # A refusal that carries NO record still refuses and still records a durable manifest, with the
-    # generic reason as the documented fallback.
-    def _bare(url, repo):
-        raise RuntimeError("attestation blew up with no record")
-
-    monkeypatch.setattr(e2e, "runtime_attestation", _bare)
-    assert e2e.main() == 3
-    assert "no record" in capsys.readouterr().err
-    assert json.loads((out_root / "run_manifest.json").read_text(encoding="utf-8")) == manifest
-    [refused] = out_root.glob("run_manifest_*.json")
-    extra = json.loads(refused.read_text(encoding="utf-8"))["extra"]
-    assert extra["refusal"]["reason"] == "runtime_attestation_failed"
-    assert extra["runtime_attestation"] == {"pending": "not_attested_yet"}
-
-
 # --------------------------------------------------------------------------------------
 # The recorded exit status must BE the process's exit status. Three review rounds found a
 # fresh instance of "recorded != real" (a SystemExit flattened to 1, a re-raise after
@@ -6624,50 +5553,14 @@ def _process_status_of(main) -> int:
 def _refusal_case_programbench(tmp_path, monkeypatch):
     from devtools.benchmarks.programbench import run_programbench as pb
 
-    out_root = tmp_path / "pb"
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    instruction = tmp_path / "task.txt"
-    instruction.write_text("do it", encoding="utf-8")
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-
-    def _boom(container_name):
-        raise RuntimeError("cleanroom container is not running")
-
-    monkeypatch.setattr(pb, "run_root", lambda *_a, **_k: out_root)
-    monkeypatch.setattr(pb, "preflight_cleanroom_container", _boom)
+    monkeypatch.setattr(pb, "timestamp_run_id", lambda prefix: prefix)
     monkeypatch.setattr(
         sys, "argv",
-        ["run_programbench.py", "--workspace", str(workspace), "--instruction-file",
-         str(instruction), "--container-name", "c", "--instance-id", "inst-a",
-         "--settings-path", str(settings), "--allow-dirty-seed"],
+        ["run_programbench.py", "--run-id", "refused", "--set", "gate-20", "--harness", "oracle",
+         "--programbench-root", str(tmp_path / "absent"), "--harbor-root", str(tmp_path / "absent"),
+         "--allow-dirty-seed"],
     )
-    return pb.main, out_root / "inst-a" / "run_manifest.json"
-
-
-def _refusal_case_programbench_e2e(tmp_path, monkeypatch):
-    from devtools.benchmarks.common.manifests import RuntimeAttestationRefused
-    from devtools.benchmarks.programbench import run_programbench_e2e as e2e
-
-    out_root = tmp_path / "pb-e2e"
-    settings = tmp_path / "settings.json"
-    settings.write_text("{}", encoding="utf-8")
-
-    def _refuse(url, repo):
-        raise RuntimeAttestationRefused("runtime attestation failed reason=runtime_unreachable",
-                                        {"reason": "runtime_unreachable", "ok": False})
-
-    monkeypatch.setattr(e2e, "_load_instances",
-                        lambda **_k: [{"instance_id": "inst-a", "image_name": "img-a"}])
-    monkeypatch.setattr(e2e, "run_root", lambda *_a, **_k: out_root)
-    monkeypatch.setattr(e2e, "runtime_attestation", _refuse)
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_programbench_e2e.py", "--allow-dirty-seed", "--settings-path", str(settings),
-         "--ouroboros-url", "http://127.0.0.1:9"],
-    )
-    return e2e.main, out_root / "run_manifest.json"
+    return pb.main, tmp_path / "bench_runs/programbench/refused/launches/launch/run_manifest.json"
 
 
 def _refusal_case_swebench_predictions(tmp_path, monkeypatch):
@@ -6930,23 +5823,14 @@ def _refusal_case_osworld_adapter_skeleton(tmp_path, monkeypatch):
 
 _REFUSAL_CASES = (
     _refusal_case_programbench,
-    _refusal_case_programbench_e2e,
-    _refusal_case_swebench_predictions,
-    _refusal_case_pro_predictions,
-    _refusal_case_harness_bench_fast,
-    _refusal_case_run_pro,
     _refusal_case_auto_run,
-    _refusal_case_run_clb,
-    _refusal_case_run_step_agent,
-    _refusal_case_run_cu_bridge_agent,
-    _refusal_case_run_cu_bridge_agent_seed_gate,
     _refusal_case_osworld_adapter_skeleton,
 )
 
 
 @pytest.mark.parametrize(
-    "build_case", chosen_rows(_REFUSAL_CASES, 0, 6, 11),
-    ids=chosen_rows([case.__name__[len("_refusal_case_"):] for case in _REFUSAL_CASES], 0, 6, 11),
+    "build_case", _REFUSAL_CASES,
+    ids=lambda case: case.__name__.removeprefix("_refusal_case_"),
 )
 def test_migrated_launcher_exit_status_matches_the_recorded_exit_code(build_case, tmp_path, monkeypatch):
     """The manifest's `exit_code` must BE the status the process exits with, per launcher.

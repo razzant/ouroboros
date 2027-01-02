@@ -349,12 +349,12 @@ def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_r
 
 def test_harbor_agent_prefix_installs_imageio_ffmpeg():
     """TB P0-1 pin: the harbor install script puts ffmpeg into the AGENT prefix
-    (pip imageio-ffmpeg) so extract_video_frames works inside task containers."""
+    (imageio-ffmpeg) so extract_video_frames works inside task containers."""
     import pathlib
 
     src = (pathlib.Path(__file__).resolve().parents[1]
-           / "devtools" / "benchmarks" / "terminal_bench" / "harbor_installed_agent.py").read_text(encoding="utf-8")
-    assert "pip install imageio-ffmpeg" in src
+           / "devtools" / "benchmarks" / "harbor_agent" / "container_install.sh").read_text(encoding="utf-8")
+    assert "\ninstall imageio-ffmpeg" in src
 
 
 def test_media_user_files_admission_read_parity(tmp_path, monkeypatch):

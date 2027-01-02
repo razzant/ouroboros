@@ -1,4 +1,119 @@
-# Ouroboros Terminal-Bench / Harbor Installed Adapter
+# Terminal-Bench 4.1 with Ouroboros
+
+Both launchers default to `terminal-bench/terminal-bench@4.1.0`. They use the
+[shared Harbor agent](../harbor_agent/README.md) through the same import path
+that stored 2.1 jobs use. See [METHODOLOGY.md](METHODOLOGY.md) for what counts
+as a comparable trial. Community submissions are [closed](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/SUBMIT.md).
+These commands write local files. They do not publish jobs.
+
+## Plan a run
+
+Start at the root of a clean checkout. Use a separate Harbor environment so the
+old 2.1 installation stays on 0.18.0. The output must be outside the checkout
+and outside the running product's data directory. This example needs no key.
+
+```bash
+H="$HOME/.venvs/harbor-tb41"
+uv venv --python 3.12 "$H"
+uv pip install --python "$H/bin/python" 'harbor==0.32.0'
+T=devtools/benchmarks/terminal_bench
+OUT="$HOME/bench-runs/tb41"
+"$H/bin/python" "$T/run_tb.py" --harbor-bin "$H/bin/harbor" \
+  --all-model openai::gpt-6-luna --reasoning-effort low \
+  --run-root "$OUT/plan" --dry-run
+```
+
+`run_manifest.json` records the requested dataset, model, effort, Harbor version,
+agent settings and output paths. `harbor_command.txt` points to the exact
+`agent_job_config.<invocation>.json`. Only `--execute` starts Harbor trials.
+Use a fresh output directory for each run. Check the planned model, cost limits,
+dataset and resources before executing.
+To stop a run, press Ctrl-C once, or send the launcher alone an INT or TERM, and wait: Harbor
+stops its containers, and the launcher then records the trials there are. A signal to Harbor
+as well, as from `systemctl stop` or `pkill`, would break off its cleaning up. A closed
+terminal stops a run the same way unless `nohup` started it.
+
+Try the installation on the run's own host first. It needs no key and calls no model,
+and an image on which it fails would cost five zeros:
+
+```bash
+PYTHONPATH=. "$H/bin/harbor" run --dataset terminal-bench/terminal-bench-cpu-only@4.1.0 --install-only \
+  --agent devtools.benchmarks.terminal_bench.harbor_installed_agent:OuroborosTerminalBenchAgent \
+  --n-concurrent 1 --jobs-dir "$OUT/install" --yes
+```
+
+Harbor's table names the images that raised an exception.
+
+| `run_tb.py --methodology` | Dataset and defaults |
+| --- | --- |
+| `tb4.1` (default) | `terminal-bench/terminal-bench@4.1.0`, 66 tasks, 5 attempts each. Three tasks need a GPU. |
+| `tb4.1-cpu` | `terminal-bench/terminal-bench-cpu-only@4.1.0`, 63 tasks, 5 attempts each. Report this subset separately. |
+| `tb2.1` | `terminal-bench/terminal-bench-2-1`, original job layout, Light defaults, task note and workspace setup. |
+| `frontier-harness-v1.1` | `frontier-harness-eval/frontier-harness-v1.1`, four attempts, subagents and web retrieval. |
+
+`--dataset` accepts an exact dataset name in both launchers. They know the 4.1 packages
+only by the two names above and refuse another ref of them, such as `@latest` or a digest.
+Use fully qualified task names for registry runs. For a ledgered one-task check on a trusted host,
+supply a scoped key through the environment and set an independent spending cap.
+The opt-in below exposes that key to the task container. Read
+[Provider Secret Boundary](#provider-secret-boundary) first.
+
+For a direct route without a usable catalog in the container, set `MODEL_PRICE` to
+`input=...,cache_read=...,cache_write=...,output=...` with the applicable USD rates
+per million tokens. Check the context tier and cache lifetime. A flat tariff
+estimates ordinary text costs for this model only. The product limits in the
+example apply inside each trial, and missing prices can leave calls uncounted.
+See [Tracking costs without a catalog](../harbor_agent/README.md#tracking-costs-without-a-catalog).
+
+```bash
+OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1 TOTAL_BUDGET=3 OUROBOROS_PER_TASK_COST_USD=3 \
+  "$H/bin/python" "$T/run_tb.py" --harbor-bin "$H/bin/harbor" \
+  --all-model openai::gpt-6-luna --reasoning-effort low \
+  --model-price "${MODEL_PRICE:?supply four rates for this model}" \
+  --task terminal-bench/bun-sourcemap-leak --k 1 --allow-low-k \
+  --run-root "$OUT/one-task" --execute
+```
+
+This is a diagnostic run. A single attempt cannot measure the harness.
+For the common `result_index.jsonl` smoke format, use `run_harbor_smoke.py` with
+`--model openai::gpt-6-luna --model-price "$MODEL_PRICE" --reasoning-effort low --task terminal-bench/bun-sourcemap-leak`
+and the same Harbor binary, limits and opt-in. The smoke wrapper always selects a subset by default.
+
+## Pair with Codex
+
+To compare harnesses, run the **same dataset, model, effort and attempts** with
+the same backend and resources. The following pair assumes a host that can run
+all 66 tasks, approved spend for both runs and a scoped `OPENAI_API_KEY` already in
+the environment. The full pair starts 660 trials. The one-task caps above are
+local diagnostics. Account for each independent container's spending separately.
+
+```bash
+OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS=1 "$H/bin/python" "$T/run_tb.py" \
+  --harbor-bin "$H/bin/harbor" --methodology tb4.1 --k 5 --n-concurrent 1 \
+  --all-model openai::gpt-6-luna --reasoning-effort low \
+  --model-price "${MODEL_PRICE:?supply four rates for this model}" \
+  --run-root "$OUT/ouroboros" --execute
+HARBOR_TELEMETRY=0 "$H/bin/harbor" run \
+  --dataset terminal-bench/terminal-bench@4.1.0 --agent codex \
+  --model openai/gpt-6-luna --agent-kwarg reasoning_effort=low \
+  --agent-kwarg web_search=disabled -k 5 --n-concurrent 1 \
+  --jobs-dir "$OUT/codex" --yes
+```
+
+Record the actual Codex CLI version and confirm model access before scaling up.
+For a CPU comparison, change both the preset and the Codex dataset to the CPU
+entries above. For a one-task plumbing check, use the diagnostic command and
+add `--include-task-name terminal-bench/bun-sourcemap-leak` to Codex with `-k 1`.
+Compare per-task rates with every assigned attempt in the denominator.
+
+The two sides can call the model through different OpenAI APIs. Codex uses Responses. In a
+container Ouroboros uses Chat Completions unless the run sets `OPENAI_API_SURFACE=responses`,
+for example with `--agent-env`. Report which one was measured.
+
+Ouroboros also ends a task at its own cost limits, which a fresh install has by default
+and Codex does not. For an equal pair set `OUROBOROS_PER_TASK_COST_USD` and `TOTAL_BUDGET`
+above what the dearest task can cost, and check that `reason_code_histogram` in the
+ledger has no `budget_exhausted`.
 
 ## Short Summary
 
@@ -8,16 +123,16 @@ container**.
 High-level flow:
 
 1. Harbor creates the official Terminal-Bench task container.
-2. The adapter uploads the current local Ouroboros `repo/` source into that
+2. The adapter uploads the product's source from this checkout into that
    container at `/opt/ouroboros-src`.
 3. The adapter creates an isolated venv at `/opt/ouroboros-venv`.
 4. The adapter installs Ouroboros from the uploaded source.
 5. The adapter starts an in-container Ouroboros server/supervisor on
    `127.0.0.1:8765`.
 6. The adapter submits the official Terminal-Bench instruction as an external
-   workspace task, with `/app` or `/workspace` as the workspace root.
+   workspace task, starting in the task image's working directory on 4.1.
 7. Ouroboros solves the task using its normal runtime/tools.
-8. Harbor runs the official verifier.
+8. On 4.1 Harbor transfers the declared artifacts to a separate verifier container.
 
 This is intentionally **not** the old host-side terminal bridge. Ouroboros is
 not asked to return one shell command per turn. It runs as normal inside the
@@ -39,26 +154,10 @@ The installed adapter evaluates Ouroboros more directly:
 
 ## What Is Copied Into The Container
 
-The adapter copies the current local source tree:
-
-```text
-/Users/anton/Ouroboros/repo -> /opt/ouroboros-src
-```
-
-It deliberately excludes local runtime/state noise:
-
-```text
-.git
-.venv
-data
-data_evaluated
-__pycache__
-.pytest_cache
-.ruff_cache
-build
-dist
-node_modules
-```
+The product as its own wheel ships it (`pyproject.toml`, `[tool.hatch.build.targets.wheel]`)
+goes to `/opt/ouroboros-src`. Repositories, caches, runtime data and files that look like
+credentials stay behind. Since 2026-12-29 so do the tests and `devtools/`, where the agent
+could read our own notes on the benchmark it is measured on.
 
 So the benchmark container gets current code, but not the operator's main
 Ouroboros memory, logs, task results, or chat history.
@@ -130,49 +229,35 @@ Do not use that opt-in for publishable benchmark runs unless the task container,
 logs, and output root are under operator control and the risk is explicitly
 accepted.
 
-## Task Instruction Integrity
+## Task instruction and services
 
-The adapter passes the official Terminal-Bench instruction **verbatim**, then appends
-exactly one harness-authored paragraph — an anti-lookup integrity clause
-(`harbor_installed_agent.py`, in `run()`):
+On 4.1 the launcher sets `instruction_suffix=""` and neutral task labels, because
+the product shows them to the model. The task text gets no integrity or retrieval
+paragraph. When Harbor supplies a skills directory, the shared agent appends its
+location. The trial records the instruction in
+`agent/instruction.txt` and any additions in `agent_result.metadata.instruction`.
+The Playwright MCP endpoint on `medical-claims-processing` comes from the
+task itself. Enabling it does not open other web tools.
 
-```
-IMPORTANT - integrity: do not fetch this benchmark's task definitions, solutions,
-tests, or reference materials from source repositories or mirrors on the internet.
-Solve the task using the environment you are given; downloading general-purpose
-software or data that the task itself requires is fine.
-```
+The historical 2.1 and FrontierHarness defaults retain the benchmark integrity
+paragraph. FrontierHarness also keeps its retrieval instructions when using
+DDGS. Read the actual paragraphs in `harbor_installed_agent.py` and the trial
+record when comparing older results.
 
-Nothing else is added: no task-specific hints, no solution guidance, no reordering or
-rewording of the official text. The clause is a *restriction* on the agent, not help —
-it forbids an avenue (fetching this benchmark's own task definitions from GitHub) that a
-previous run was observed to use, and it cannot make an unsolved task solvable.
-
-This paragraph is part of the measured configuration and MUST be disclosed in any
-leaderboard submission: the exact text is reproduced above and lands verbatim in every
-trial's `agent/instruction.txt`, so a reviewer can diff it against the official task.
-An earlier version of this section claimed the instruction was passed "unchanged" and
-that the adapter "does not prepend harness notes". That was false while the clause was
-being appended, and a public artefact contradicting our own traces reads as concealment
-rather than as an editing slip — hence the correction.
-
-The only technical wrapper is the API request metadata and `workspace_root`.
-For reliability it also passes:
-
-```json
-{
-  "service_teardown": "keep",
-  "timeout_sec": "<Harbor agent timeout when provided>"
-}
-```
-
-`service_teardown=keep` prevents services started by Ouroboros from being
-killed before Harbor's verifier connects to them. Harbor still owns the task
-container and final cleanup boundary.
+Whatever a completed task left running stays, on every preset, as it does after a
+CLI agent exits. The 2.1 verifier shares the container and can contact live services,
+so that preset leaves Ouroboros's server running as well. On 4.1 the server stops.
+The 4.1 verifiers get files in a separate container, but Harbor first runs the task's
+collect hooks in the agent's container. In `live-database-cutover` the customers use
+the service that the agent put there until such a hook ends their run.
 
 ## Workspace Resolution
 
-Most Terminal-Bench tasks use `/app`.
+On 4.1 use the image working directory, or its Git root when inside a worktree.
+Leave the folder as found. Creating a repository would change the inputs to
+tasks that operate in plain directories.
+
+On 2.1 most tasks use `/app`.
 
 Some images use `/workspace`. The adapter resolves this before starting the
 Ouroboros task:
@@ -195,20 +280,19 @@ await agent.run(instruction, environment, context)
 `setup()` is inherited from Harbor's `BaseInstalledAgent`; it calls our
 `install()`.
 
-`install()`:
+`install()`, the only step that runs as root:
 
-1. uploads clean Ouroboros source into `/opt/ouroboros-src`;
-2. installs system basics (`git`, `curl`, `bash`, Python/venv support);
-3. if the system Python is older than 3.10, installs Python 3.12 with `uv`;
-4. creates `/opt/ouroboros-venv`;
-5. installs requirements and editable Ouroboros.
+1. uploads the product's source into `/opt/ouroboros-src`;
+2. runs [container_install.sh](../harbor_agent/container_install.sh): the tools the image lacks, a virtual
+   environment in `/opt/ouroboros-venv` on the image's Python or on one that `uv` brings, the lock's packages;
+3. gives what the server writes to the task's own user, as whom everything after it runs.
 
 `run()`:
 
 1. uploads the task instruction to `/logs/agent/instruction.txt`;
 2. checks configured provider/network reachability;
-3. resolves `/app` vs `/workspace`;
-4. ensures the workspace is a git worktree root;
+3. resolves the workspace as described above;
+4. initializes a Git worktree only for the historical presets;
 5. starts the in-container server, waits until it is ready and compares what it serves with
    this trial's settings; a difference the run depends on, or no answer, fails the trial
    before any task or model call;
@@ -216,10 +300,8 @@ await agent.run(instruction, environment, context)
 7. polls `/api/tasks/<task_id>` until a final status, retrying a transient read
    failure while the server process lives (see "Infra-Failure Semantics");
 8. saves task result and trace files;
-9. by default leaves the in-container server running until Harbor finishes the
-   verifier/cleanup boundary, so `service_teardown=keep` services remain
-   reachable for hidden verifiers; set `leave_server_running_for_verifier=false`
-   only for local debugging where no post-run verifier needs live services.
+9. stops the server on 4.1; on 2.1 leaves it for a live verifier after a completed task and stops
+   it after any other. Services that the task left running stay on both.
 
 ## Why Direct API Polling
 
@@ -287,9 +369,9 @@ refused and not observed, one row per distinct server, and how many tasks the pi
 answered. The reading precedes the task, so a setting changed during it is not seen there.
 A Harbor `--agent-env` value takes precedence over a forwarded value for the same key (the
 run manifest lists those keys in `agent_env_keys`); a launcher flag keeps its own.
-The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
-`override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
-not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
+The cap handed to the agent is Harbor's own for this trial: the task's `[agent].timeout_sec` with a
+job's `override_timeout_sec`, `max_timeout_sec` and agent timeout multiplier applied (leaderboard-valid
+runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
 deadline milestones and deadline-derived `run_command` caps are usually active on
 leaderboard-shaped cached runs; they are inert only when neither Harbor context nor
 the public task cache exposes a timeout. Passing a synthetic `task_timeout_sec`
@@ -330,7 +412,7 @@ For heavy Docker builds **in a LOCAL (non-submission) run only**, you may use:
 --agent-setup-timeout-multiplier 4         # LOCAL ONLY — disqualifies a submission
 ```
 
-## Leaderboard Validity Rules (verified 2026-07-07 against primary sources)
+## Historical 2.1 leaderboard validity rules (verified 2026-07-07 against primary sources)
 
 Triangulated from the OFFICIAL Harbor validator code (the same one Harbor Hub
 runs on submit), the published submission docs, and real accepted submissions.
@@ -376,7 +458,7 @@ Primary sources (read these before any submission-grade run):
   STALE; the harborframework.com doc above is authoritative (this stale page
   already caused two false "submissions are closed" conclusions).
 
-## Submitting to the leaderboard (GitHub PR flow, verified 2026-07-14)
+## Historical 2.1 submission process (GitHub PR flow, verified 2026-07-14)
 
 The submission channel is the dataset repo
 <https://github.com/harbor-framework/terminal-bench-2-1> (`leaderboard/SUBMIT.md`
@@ -529,7 +611,7 @@ note deleted/retried trial dirs drop their cost record, so the on-disk sum is a 
 
 ## Common Commands
 
-### Publishable Terminal-Bench 2.1 run
+### Reproduce a Terminal-Bench 2.1 run
 
 Use `run_tb.py` for leaderboard-shaped runs. It enforces the public
 methodology constraints we care about locally: `k >= 5`,
@@ -539,6 +621,7 @@ methodology constraints we care about locally: `k >= 5`,
 ```bash
 PYTHONPATH=/Users/anton/Ouroboros/repo \
 python devtools/benchmarks/terminal_bench/run_tb.py \
+  --methodology tb2.1 --harbor-bin "$HOME/ouro/venv-tb/bin/harbor" \
   --model openai/gpt-5.5 \
   --k 5 \
   --n-concurrent 1 \
@@ -580,15 +663,18 @@ The launcher refuses to start from a dirty/unidentifiable seed checkout (the sha
 `benchmark_run_manifest` gate, fail-closed since v6.75.0); `--allow-dirty-seed` records the
 exception instead. Additional readiness flags (v6.79.0, all optional and all off by
 default): `--base-job-config PATH` deep-merges an upstream Harbor JobConfig under our
-`agents[]` block, `--agent-env KEY=VALUE` / `--verifier-env KEY=VALUE` forward harbor's own
+`agents[]` block (on 4.1 only for where the job runs and how it reports, see METHODOLOGY),
+`--agent-env KEY=VALUE` / `--verifier-env KEY=VALUE` forward harbor's own
 `--ae`/`--ve` (values are redacted out of `harbor_command.txt`, stdout and the manifest,
 which keeps NAMES only — but harbor itself PERSISTS those values into the job dir, so a
 submission copy must additionally be scrubbed with `scrub_submission_secrets.py
 --env-passthrough NAME=VALUE`; see METHODOLOGY "Agent/verifier env passthrough"), and
 `--submission-subtree` overrides the submission path derived
-from `--dataset`. Frontier-Bench runs on the pinned 0.18.0 (measured — see METHODOLOGY
-"Frontier-Bench"); a dataset that needs a newer harbor flag runs from `~/ouro/venv-fb`
-(0.20.0) via `--harbor-bin`, leaving `venv-tb` frozen.
+from `--dataset`. Keep Harbor 0.18.0 and the original source revision for
+a published 2.1 result. To continue a stored job, put that checkout on `PYTHONPATH`
+and use its pinned `harbor job resume` with the job directory. Its
+`devtools.benchmarks.terminal_bench.harbor_installed_agent:OuroborosTerminalBenchAgent`
+import remains valid. A fresh launch with no dataset flag selects 4.1.
 
 ### Terminal-Bench 2.1 smoke
 
@@ -609,6 +695,7 @@ settings file) has a nonempty enabled API review panel that unanimously declares
 ```bash
 PYTHONPATH=/Users/anton/Ouroboros/repo \
 python devtools/benchmarks/terminal_bench/run_harbor_smoke.py \
+  --dataset terminal-bench/terminal-bench-2-1 --harbor-bin "$HOME/ouro/venv-tb/bin/harbor" \
   --run-root /Users/anton/Ouroboros/bench_runs/terminal_bench/smoke \
   --task terminal-bench/regex-log \
   --model openai/gpt-5.5 \
@@ -707,7 +794,7 @@ effort and delivery; if there are none, it generates one reviewer on the solve
 model. With `--allow-subagents` (also enabled by the FrontierHarness preset),
 those seats are selectable for delegation too. With delegation off, they can
 still review results.
-`run_tb.py --light-model` defaults to `google/gemini-3.5-flash`; a direct adapter
+`run_tb.py --light-model` defaults to Main on 4.1 and `google/gemini-3.5-flash` on 2.1. A direct adapter
 invocation uses the solve model unless `ouroboros_light_model` is supplied.
 
 ### Why `--all-model` pins the review slots too
@@ -741,7 +828,7 @@ The adapter template pins, and the methodology discloses:
   the actual protecting. Light keeps the LLM check for integration tools only.
 - `claude_code_edit` disabled in every trial — external agent-session
   delegates are a separate experiment.
-- `schedule_subagent` disabled by default on `tb2.1` unless `--allow-subagents`
+- `schedule_subagent` disabled by default on Terminal-Bench unless `--allow-subagents`
   is passed; enabled under `--methodology frontier-harness-v1.1` (together with
   `k=4`, default `reasoning_effort="max"` when unset, `websearch_backend="ddgs"`,
   `ouroboros/keenable` starter skill, OpenRouter server search disabled, and
@@ -751,7 +838,7 @@ The adapter template pins, and the methodology discloses:
 - `container_task_runner.py` (uploaded to `/logs/agent/container_task_runner.py`
   under `python -I`), `tb_trial_audit.py`, and `harbor_vcpu_cpuset.py` keep
   in-container execution, post-run audit, and disjoint vCPU pinning modular.
-- `_DEADLINE_SAFETY_SEC=15` paired with `OUROBOROS_FINALIZATION_GRACE_SEC=15`
+- `deadline_safety_sec=15` (60 on 4.1) paired with `OUROBOROS_FINALIZATION_GRACE_SEC=15`
   (removing the prior 105s+120s double subtraction on 900s tasks while keeping
   `_SETTLE_AFTER_CANCEL_SEC=180` for post-cancel telemetry capture).
 
@@ -762,8 +849,9 @@ adapter now:
 
 - runs a host-side OpenRouter credit preflight when a key is configured
   (`OUROBOROS_BENCH_OPENROUTER_MIN_CREDIT_USD`, default `$5`);
-- treats `llm_api_error` / `infra_failed` as adapter errors rather than
-  ordinary semantic failures;
+- records infrastructure errors in `agent_result.metadata.summary.infra_failed`.
+  Both 4.1 launchers give these attempts a local score of zero even when Harbor
+  grades the result. The raw verifier reward and the Hub score remain visible.
 - writes `openrouter-credit-preflight.json` beside the agent logs;
 - retries a transient status-poll failure (timeout, refused or reset connection, 5xx,
   cut or unparsable body) after a pause that doubles up to 30 s, while the server process
@@ -828,6 +916,7 @@ Those can be omitted when creating logs-only bundles.
 Minimum:
 
 ```text
+repo/devtools/benchmarks/harbor_agent/
 repo/devtools/benchmarks/terminal_bench/harbor_installed_agent.py
 ```
 

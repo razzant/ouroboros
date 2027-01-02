@@ -975,8 +975,7 @@ def test_history_and_task_detail_project_terminal_canonical_accounting(tmp_path)
     )
     detail = json.loads(asyncio.run(api_task_get(detail_request)).body.decode("utf-8"))
 
-    # ProgramBench polls this exact task-detail surface before deciding whether
-    # cost is still partial; the stale child must not restart its bounded wait.
+    # A caller polling task detail for partial cost must not restart its bounded wait for the stale child.
     assert detail["status"] == STATUS_COMPLETED
     assert detail["root_phase_checkpoint"]["post_task_synthesis"] == "completed"
     assert detail["root_phase_checkpoint"]["post_task_stop_reason"] == (

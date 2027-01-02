@@ -1,8 +1,108 @@
-# Terminal-Bench 2.1 — Methodology
+# Terminal-Bench 4.1 methodology and historical 2.1 runs
 
-How Ouroboros runs Terminal-Bench 2.1 (harbor) and what a published number means.
-Companion to `README.md` (mechanics) — this file is the disclosure/validity SSOT
-for TB runs, in the same spirit as `../swe_bench_pro/METHODOLOGY.md`.
+[Terminal-Bench's own protocol](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/SUBMIT.md)
+uses Harbor. The [launcher examples](README.md#plan-a-run) include a matched Codex run.
+Keep 4.1, the 4.1 CPU subset, published 2.1 runs and FrontierHarness in separate series.
+
+## Terminal-Bench 4.1.0
+
+| Plan | Registry dataset | Tasks | Attempts at k = 5 |
+| --- | --- | ---: | ---: |
+| Default | `terminal-bench/terminal-bench@4.1.0` | 66 | 330 |
+| CPU subset | `terminal-bench/terminal-bench-cpu-only@4.1.0` | 63 | 315 |
+
+Both CLIs accept the CPU spelling from the [release notes](https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0),
+`terminal-bench/terminal-bench-cpu@4.1.0`. They record and pass the name from the
+[publication workflow](https://github.com/harbor-framework/terminal-bench/blob/main/scripts/release-build/README.md)
+shown in the table. On 2026-12-29 Harbor resolved the full set to
+`sha256:5881c1b1c74a96f07baef00a7c869e09802704bc0dc912c870e7acccc11440da`
+and the CPU set to `sha256:ff571d9450cd190a7c4b3b5e0d53cb287943c3de493a3c443efceeaf2c7a7a73`.
+All 63 shared task references matched by digest.
+
+Use Harbor **0.32.0**. Its job config records the agent name, import path, model in
+`provider/model` form and the selected `kwargs.reasoning_effort`. The installed agent
+declares that capability and applies the same effort to the task, minimum and maximum.
+`--all-model` pins the solve model, Light, fallback and review panel. Keep model version,
+reasoning effort, provider, dataset version, backend, attempts and limits equal across
+harnesses. Record the actual agent and model identities from each trial as well as the plan.
+
+Both launchers accept `--model-price` for the served Main route. Its four rates in USD per
+million tokens travel in the saved agent kwargs. The product uses them for ordinary text
+calls without catalog prices. Record the rate source, tier and cache lifetime when reporting
+costs. Separate provisional amounts from final bills and disclose any unpriced calls.
+A missing cost is unknown. Use an independent spending cap across trials.
+
+The [4.1.0 task files](https://github.com/harbor-framework/terminal-bench/tree/v4.1.0/tasks)
+set 28,800 seconds for every agent and use a separate verifier. Harbor transfers the
+declared artifacts. Resource requests reach 16 CPUs and 32 GiB of RAM. The GPU tasks are
+`fp8-rmsnorm-gemm`, `jax-speedrun-gpu` and `math-eval-grader`. The CPU set is a
+distinct registry release. It still includes tasks too large for a small Docker host.
+
+Use the original registry packages and their own clocks and resources. Keep at least five
+attempts per task. Leave the overall multiplier at 1 and omit all phase multipliers. A
+base config may only say where the job runs and how it reports: names and folders, the
+backend (`type`, `import_path`, `force_build`, `delete`, and `guarantee` for the task's
+own CPU and memory, as in the maintainers' runs) and logging. `run_tb.py` refuses any
+other field that is set, among them tasks, instructions, limits, resources, hosts, mounts,
+variables and a backend's free `kwargs`. This is our rule and stricter than the official
+check, which looks at timeouts and resource overrides. It also refuses retries, which the
+maintainers' own 4.0 runs allowed for errors other than timeouts: Harbor deletes the
+failed attempt before it tries again, and with it the attempt's cost.
+
+The `--task` filter, development overrides, a named job or `--allow-low-k` with fewer than
+five attempts yield local evidence only. `leaderboard_valid` records the launcher's local
+checks. An executed full run also needs complete coverage and a trajectory for every
+rewarded attempt, as the official check does. The maintainers currently accept only their
+own submissions. The
+[official workflow](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/SUBMIT.md)
+uses Harbor Hub jobs and `lb filter --leaderboard 4-1-0`. The launcher's local
+`metadata.yaml` is a disclosure aid for this version. No upload is automatic.
+
+The agent uses the task image's working directory and leaves Git metadata alone.
+The launcher adds no integrity paragraph. Harbor may supply a skills directory or task
+MCP servers. In particular `medical-claims-processing` declares a Playwright SSE server.
+Only task MCP is exempt from the no-web check. Harbor's network policy applies to the
+task shell independently of the agent's tool settings. The agent requests no change to
+the task's network baseline. Ouroboros's server stops when the task is over. What the
+completed task left running stays until Harbor stops the container, because collect hooks
+and sidecars can still use it (`live-database-cutover`).
+The task ends 60 seconds before Harbor's limit so that its evidence is kept in time.
+See the [common agent](../harbor_agent/README.md) for the installation, credential boundary,
+observation and teardown contracts.
+
+### Reading a 4.1 disclosure ledger
+
+- Read the launch's own `disclosure_ledger.<invocation>.json`. Harbor's `lock.json` lists
+  every assigned attempt in `trials[].task.name`, including tasks without a result yet.
+  Job totals can establish the overall denominator but cannot provide per-task counts.
+  Unreadable and missing trials stay in that denominator. A reused job reports only new
+  or changed evidence, with no full-job percentage.
+- `score` is 1 for a positive valid verifier reward with no Harbor exception or adapter
+  infrastructure error. We apply the zero-for-errors rule in SUBMIT.md to both. The adapter
+  records a provider failure as `agent_result.metadata.summary.infra_failed=true` even if
+  Harbor grades work already done. An unanswered owner question alone sets no such flag.
+  `accuracy_pct` is 100 times the sum of these scores
+  divided by the number assigned. `per_task_pass_rate` uses each task's assignment count.
+  `reward_distribution` retains raw values and groups missing rewards under `null`.
+- Harbor 0.32 can retain a valid verifier reward after an agent timeout. Its
+  [uploader](https://github.com/harbor-framework/harbor/blob/v0.32.0/src/harbor/upload/uploader.py)
+  consults `reward_valid`. The [leaderboard metric](https://github.com/harbor-framework/terminal-bench/blob/main/leaderboard/src/leaderboard/core/metrics.py)
+  counts positive uploaded rewards. `hub_score` and `hub_accuracy_pct` expose that
+  calculation on the assigned attempts so a difference can be traced to a trial. The smoke
+  wrapper writes the same ledger for 4.1 and takes its index from it: `official_reward` and
+  `hub_reward` are a task's rates in `per_task_pass_rate` and `hub_per_task_pass_rate`.
+- `trial_coverage_complete` requires an unfiltered job at the requested k ≥ 5 with a
+  result or recorded failure for every attempt in the release. `n_scored_trials` counts
+  valid numeric rewards. If none exist the launcher exits nonzero, even if Harbor itself
+  exited zero. A fully graded run whose rewards are all zero is a completed run.
+- `rewarded_without_trajectory` names the attempts that would fail the official check.
+- `sources` counts what the attempts ran: commit, `-dirty` for a checkout that is not known to be clean, and the digests of
+  the product and of the agent's own files in the container. The agent takes both from the checkout once for each attempt,
+  so do not commit, pull or edit there while a run goes on. `one_source` is
+  false when an attempt differs from the launch's commit or from the others, or was graded without such a record, and the
+  run is then not fit for the leaderboard.
+- `total_cost_usd` is null unless the cost of every assigned attempt is known.
+  `known_cost_usd` adds up the known ones and `trials_without_cost` counts the others.
 
 ## CLEAN SEED PRECONDITION (MANDATORY)
 
@@ -14,19 +114,31 @@ COMMIT ADAPTER EDITS (WIP COMMIT RECORDED IN RUN NOTES IS FINE) AND REMOVE
 STRAY FILES BEFORE LAUNCH; IF DIRT IS FOUND AFTER LAUNCH, ESCALATE TO THE
 OWNER IMMEDIATELY.**
 
+`run_tb.py` records `leaderboard_valid` only for a run that was admitted from a clean checkout and whose plan is complete.
+An unclean checkout that `--allow-dirty-seed` let in is graded `unclean_seed`; a launch that is refused or fails before that
+keeps `not_admitted`.
+An executed 4.1 run is `incomplete` until its trials say otherwise. `--verifier-env` is no part of the 4.1 protocol: it can
+replace the limits that a task's verifier measures by, so such a run stays local.
+
 ## Protocol
 
 - Official harbor harness and task images; `run_tb.py` launches the installed
   full-Ouroboros agent (`harbor_installed_agent.py`) — the agent installs its own
-  venv prefix inside each task container (system Python, `pip install -e`, and
-  since v6.56.0 `imageio-ffmpeg` in the SAME agent prefix so `extract_video_frames`
-  works without touching task-owned packages; a failed install degrades to the
-  typed `EXTRACT_VIDEO_FRAMES_UNAVAILABLE` + cv2 workaround hint).
+  venv prefix inside each task container (the image's Python or one that `uv` brings,
+  the lock's packages, and since v6.56.0 `imageio-ffmpeg` in the SAME agent prefix so
+  `extract_video_frames` works without touching task-owned packages; a failed install
+  degrades to the typed `EXTRACT_VIDEO_FRAMES_UNAVAILABLE` + cv2 workaround hint).
+- **Since 2026-12-29 the container holds the product alone, and only the installation is root.** Earlier
+  trials also had this checkout's tests and `devtools/`, this file included, in `/opt/ouroboros-src`, and
+  wrote the data root as root whatever user the task named.
+- **Since 2026-12-29 a trial that leaves Ouroboros's server up (2.1, FrontierHarness) does so only after a completed
+  task.** Earlier trials left it after any result, so the helpers of a parked task could go on writing while the
+  verifier graded.
 - Agent-setup phase installs AGENT dependencies only — never task dependencies,
   never edits to task files; solving starts only after install completes.
 - Harbor owns task timeouts; Ouroboros deadline milestones are inert unless the
   task carries `deadline_at`. The in-container finalization margin is
-  `_DEADLINE_SAFETY_SEC=15` paired with `OUROBOROS_FINALIZATION_GRACE_SEC=15`
+  `deadline_safety_sec=15` (60 on 4.1) paired with `OUROBOROS_FINALIZATION_GRACE_SEC=15`
   (post-cancel telemetry capture stays bounded by `_SETTLE_AFTER_CANCEL_SEC=180`).
 - k trials per task follow the leaderboard's k; the disclosure ledger
   (`disclosure_ledger.<invocation>.json`, also mirrored atomically to
@@ -141,7 +253,7 @@ assumed in two places that used to hardcode TB2.1:
 
 - **Per-task wall-clock cap.** The adapter reads `[agent].timeout_sec` from the task's own
   `task.toml`, taking the task from Harbor's record of the trial (`<trial>/config.json`, written
-  before the agent phase in harbor 0.18.0 and 0.24.0): the package `<org>/<name>@sha256:<digest>`
+  before the agent phase in Harbor 0.18.0, 0.24.0 and 0.32.0): the package `<org>/<name>@sha256:<digest>`
   the dataset manifest pins, read at `~/.cache/harbor/tasks/packages/<org>/<name>/<digest>/task.toml`
   (harbor's `PackageTaskId.get_local_path`), or a local task path. The package keeps its own org,
   which a multi-org dataset does not share: FrontierHarness (`frontier-harness-eval/...`) lists
@@ -208,17 +320,17 @@ assumed in two places that used to hardcode TB2.1:
     both `ensure_ascii` settings, never a hand-kept escape table — and BOTH the replacement
     pass and the independent verify pass use that expanded set, so `verify_leftovers=0` cannot
     be reported while a secret survives in any persisted form.
-- `--base-job-config` deep-merges an upstream JobConfig UNDER our block: every key we do
-  not set survives verbatim, while `agents[]` — including `agents[0].name`, whose absence
+- `--base-job-config` deep-merges an upstream JobConfig UNDER our block. On 4.1 only the
+  fields listed above may be set in it. The `agents[]` block — including `agents[0].name`, whose absence
   permanently invalidates a submission (terminal-bench-2-1#121) — always stays ours.
 - **Agent web tools stay OFF by default** (`--disable-agent-web`, the reward-hacking guard)
   and `metadata.yaml` declares no `web_search` role while they are off. A dataset whose
   own rules permit web access is run with the explicit `--allow-agent-web` flag, which
   prints a loud non-leaderboard-faithful warning for TB2.1 and is recorded in the manifest
   and the disclosure ledger — never a silent default. While they are off the container also
-  gets no starter skill, no MCP server, no provider-side search, and no tool that reads
+  gets no starter skill, no host MCP server, no provider-side search, and no tool that reads
   GitHub or installs a skill; a trial whose server still offers any of these is refused
-  before its task. Shell commands keep the network the task itself allows.
+  before its task. Only task-declared MCP servers are exempt. Shell commands keep the network the task itself allows.
 - **The container is a fresh install plus recorded differences (2026-12-24).** Before that an
   unnamed host settings file also passed on its context mode, efforts and review-cycle cap,
   and records described only what was sent. Compare such series only after checking those
@@ -266,58 +378,29 @@ assumed in two places that used to hardcode TB2.1:
   agent metadata: every seat's `subagent_id`, `route{kind, target_id[, profile_id]}`, `effort` and
   `delivery` (`packet`/`native`; `session` for an agent-session row). A fixed-model run's manifest
   carries the same record as `harness.fixed_model_actor.review_pool`, beside `mismatches`; every
-  launched run's manifest carries the container's whole roster as `available_subagents`.
-- **Harbor version:** the pinned TB2.1 bench venv is harbor **0.18.0** (`~/ouro/venv-tb`). 0.20.0
-  is the current latest and is installed in a SEPARATE venv (`~/ouro/venv-fb`), reachable via
-  `--harbor-bin` and leaving `venv-tb` frozen at 0.18.0 so published TB2.1 numbers keep their
-  harness. Note `--base-job-config` is OURS, not a harbor flag — harbor only ever had
-  `-c/--config`, in both versions. Since v6.79.0 the manifest and the disclosure ledger record
-  `harbor_bin` / `harbor_version` / `harbor_env_effective` (CLI `--harbor-env` > `--base-job-config`
-  `environment.import_path`/`type` > Harbor's default `docker`), so the harness and backend behind a
-  number are read off the artifact instead of reconstructed from operator memory; an
-  un-interrogable binary records `harbor_version: ""` (visibly unknown, never assumed).
+  launched run's manifest carries the container's whole roster as `available_subagents`, with reviewers under the names that
+  the host gave them: a saved job's digest is of these. Each trial's `review_pool` has the names they ran under.
+- **Harbor version.** The launch manifest and ledger record `harbor_bin`, the observed
+  `harbor_version` (empty if unknown) and `harbor_env_effective`. An explicit `--harbor-env`
+  takes priority over `environment.import_path` or `environment.type` in the base job config.
+  Harbor defaults to Docker. Use `--harbor-bin` to select the pinned environment.
 
-## Frontier-Bench (readiness only — NO run has been scored)
+## Reproducing earlier series
 
-Frontier-Bench is Terminal-Bench's declared successor (harbor + Laude Institute, data/research
-contributions from Snorkel AI), and it is **a harbor dataset, not a new harness**. Consequences for
-this launcher, all verified on this host rather than assumed:
+For a published 2.1 result use the source revision, settings, job files and Harbor **0.18.0**
+of that run. An explicit `--methodology tb2.1` on this checkout recovers the 2.1 defaults,
+dataset name, model label and directory layout. A saved job can still import
+`devtools.benchmarks.terminal_bench.harbor_installed_agent:OuroborosTerminalBenchAgent`.
+Jobs without the new options keep their original workspace fallback, integrity note and
+live-verifier service policy. If a named 2.1 job exists in the old layout, a launch that
+omits both preset and dataset refuses to start it over on 4.1. Choose the dataset explicitly.
+The installer and runtime of this checkout have evolved,
+so record the source revision alongside the model before comparing numbers.
 
-- **Identity:** `frontier-bench/frontier-bench` (`FRONTIER_BENCH_DATASET` in `run_tb.py`), ref
-  `latest`. Harbor 0.18.0 resolves and downloads it (74 tasks). `latest` is a **mutable tag row**,
-  so a reproducible run MUST pin an immutable ref — `@v0.1.0`, `@<revision>` or
-  `@sha256:<digest>`. Verified with a negative control on harbor 0.18.0: `@v0.1.0` resolves 74
-  tasks, a bogus `@v9.9.9` exits non-zero. Published refs at the time of writing: `v0.0.1`,
-  `v0.1.0` (== `latest`, revision 3).
-- **Task shape is TB2.x-identical** (`task.toml`, `instruction.md`, `environment/Dockerfile`,
-  `tests/test.sh`, `solution/solve.sh`), so the installed-agent adapter is compatible unchanged and
-  the dataset-parametric wall-clock lookup works as-is: the cache subtree is
-  `~/.cache/harbor/tasks/packages/frontier-bench/<task>/<digest>/task.toml`.
-- **Backend: local docker is sufficient — a cloud sandbox is NOT required.** Upstream develops and
-  runs its CI/leaderboard on Modal (`--env modal`), which is easy to misread as a hard requirement.
-  Measured instead: the oracle solution of a real FB task (`bun-sourcemap-leak`) scored **reward
-  1.0, 0 exceptions, 69 s** on harbor 0.18.0 against the local rootless docker daemon, through the
-  same separate-environment verifier the benchmark scores with. Backend selection is now explicit
-  via `--harbor-env` (harbor's own `-e/--env`) and is disclosed either way.
-- **What local docker does NOT cover:** 4 of 74 tasks request `gpus = 1`
-  (`exam-pdf-eval`, `fp8-rmsnorm-gemm`, `jax-speedrun-gpu`, `math-eval-grader`) and one of those
-  also requests 1 TB of storage; 1 task (`medical-claims-processing`) declares MCP servers. Those 4
-  REFUSE loudly rather than silently mis-scoring: harbor's docker backend advertises no GPU
-  capability, so `_validate_gpu_support` raises before the agent starts (the backend contains no
-  nvidia wiring at all, so this host's own H200s do not change it). 12 tasks use multi-container
-  `docker-compose`, which local docker handles natively. A partial run MUST
-  disclose which tasks were excluded and why — an unscored task is not a failed task.
-- **Cost/time shape (the reason a "small" smoke is not cheap):** per-task agent timeouts are
-  `[agent].timeout_sec` **median 7200 s, min 1800 s, max 28800 s** — an order above TB2.1 — and the
-  expert-time estimates run 0.75–60 h. Task selection for a smoke must therefore be driven by these
-  declared caps, not by task count.
-- **Scoring and submission:** harbor scores locally (reward per trial, mean in the job
-  `result.json`), so a smoke needs **no submission, no upload, and no Hub account**. Leaderboard
-  submission mechanics for FB are NOT established here and must be read from upstream at submission
-  time — the same fastest-rotting-fact rule that already applies to TB2.1.
-- **Contamination canary:** every FB `task.toml` carries a `harbor-canary GUID` line. Treat it like
-  task content: never quote it into a public artifact, a commit message, or a model prompt beyond
-  the container it already lives in.
+FrontierHarness is an independent preset of `run_tb.py`. Select it with
+`--methodology frontier-harness-v1.1` and keep that series' original Harbor environment.
+It retains its own review, web retrieval, subagent, clock and resource settings.
+The earlier Frontier-Bench dataset name is recognized for historical jobs only.
 
 ## Review-mode disclosure
 
@@ -327,7 +410,7 @@ advisory review. Keep those series separate. Today `--task-review-mode` selects
 decides how to act on its findings. Blocking is no longer selectable.
 
 Since 2026-08-15 `OUROBOROS_REVIEW_MAX_CYCLES` bounds paid review waves. Each trial
-records `review_max_cycles` and `review_max_cycles_source` (agent environment override,
+records `review_max_cycles` and `review_max_cycles_source` (`server_settings`, agent environment override,
 launch environment, host settings or product default). See the [trial metadata field
 map](README.md) for the separate `forwarded_settings` effort fields.
 Once the cap is spent, the next review wave is refused with the typed
@@ -336,7 +419,7 @@ decides whether to deliver, so an exhausted cap does not by itself end the task.
 before 2026-08-15 are not comparable on this axis, nor are adapter runs from 2026-08-21 to
 2026-11-29, which pinned `unlimited` against this paragraph unless their launcher overrode it.
 
-## Leaderboard submission
+## Historical 2.1 leaderboard submission
 
 Since ~2026-07-08 the official TB2.1 submission channel is the GitHub PR flow
 in <https://github.com/harbor-framework/terminal-bench-2-1>
