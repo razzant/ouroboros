@@ -142,7 +142,7 @@ class _PreflightEnv:
 
     async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
         self.command = command
-        script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         stdout = io.StringIO()
         code = 0
         try:

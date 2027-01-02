@@ -1679,9 +1679,10 @@ def test_terminal_bench_harbor_adapter_is_optional_import():
 
 
 def test_terminal_bench_harbor_adapter_reads_canonical_version(tmp_path, monkeypatch):
+    import devtools.benchmarks.harbor_agent.agent as harbor_agent
     import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
 
-    monkeypatch.setattr(tb_agent, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(harbor_agent, "repo_root", lambda: tmp_path)
     (tmp_path / "VERSION").write_text("6.64.2\n", encoding="utf-8")
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path / "logs")
 
@@ -1718,7 +1719,6 @@ def test_terminal_bench_harbor_context_uses_physical_metrics(tmp_path, monkeypat
     for name in (
         "_network_preflight",
         "_resolve_workspace_dir",
-        "_ensure_workspace_git_root",
         "_start_server",
         "_capture_current_task_summary",
         "_stop_server",
@@ -1742,7 +1742,7 @@ def test_terminal_bench_harbor_context_uses_physical_metrics(tmp_path, monkeypat
 
 
 def test_terminal_bench_adapter_does_not_commit_target_workspace():
-    adapter = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "harbor_installed_agent.py").read_text(encoding="utf-8")
+    adapter = (REPO_ROOT / "devtools" / "benchmarks" / "harbor_agent" / "container_task_runner.py").read_text(encoding="utf-8")
     assert "git add -A" not in adapter
     assert "git commit --allow-empty" not in adapter
 
@@ -1786,7 +1786,7 @@ def test_terminal_bench_adapter_defaults_to_auto_acceptance_review(tmp_path):
     agent = tb_agent.OuroborosTerminalBenchAgent(logs_dir=tmp_path)
     env = agent._container_env()
     assert env["OUROBOROS_TASK_REVIEW_MODE"] == "auto"
-    assert env["OUROBOROS_MODEL_LIGHT"] == "google/gemini-3.5-flash"
+    assert "OUROBOROS_MODEL_LIGHT" not in env, "a run that names no model gets the product's own"
 
     agent = tb_agent.OuroborosTerminalBenchAgent(
         logs_dir=tmp_path,
@@ -1804,7 +1804,7 @@ def test_terminal_bench_adapter_defaults_to_auto_acceptance_review(tmp_path):
 
 
 def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
-    import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
+    import devtools.benchmarks.harbor_agent.source_copy as source_copy
 
     source = tmp_path / "source"
     target = tmp_path / "target"
@@ -1834,7 +1834,7 @@ def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
     (source / "python-standalone").mkdir()
     (source / "python-standalone" / "python").write_text("binary\n", encoding="utf-8")
 
-    tb_agent._copy_clean_source(source, target)
+    source_copy.copy_clean_source(source, target)
 
     assert (target / "module.py").exists()
     for name in (*secret_names, "cert.pem", "python-standalone"):
@@ -1842,16 +1842,16 @@ def test_terminal_bench_source_copy_excludes_secret_shaped_files(tmp_path):
 
 
 def test_terminal_bench_source_provenance_hashes_copied_tree(tmp_path):
-    import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
+    import devtools.benchmarks.harbor_agent.source_copy as source_copy
 
     source = tmp_path / "source"
     clean = tmp_path / "clean"
     source.mkdir()
     (source / "module.py").write_text("print('v1')\n", encoding="utf-8")
     (source / "untracked.txt").write_text("copied\n", encoding="utf-8")
-    tb_agent._copy_clean_source(source, clean)
+    source_copy.copy_clean_source(source, clean)
 
-    provenance = tb_agent._source_copy_provenance(source, clean)
+    provenance = source_copy.source_copy_provenance(source, clean)
 
     assert provenance["copy_policy"]["secret_shaped_file_copy_allowed"] is False
     assert provenance["copied_tree"]["files"] == 2
@@ -1872,7 +1872,7 @@ def test_terminal_bench_network_preflight_uses_configured_provider(tmp_path, mon
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -1966,11 +1966,8 @@ def test_terminal_bench_openrouter_preflight_admits_an_uncapped_key(tmp_path, mo
 
 
 def test_run_ouroboros_task_terminal_nonzero_exit_is_not_interruption(tmp_path):
-    """The in-container runner exits 2 to SIGNAL a terminal infra_failed result; that is a real
-    terminal task outcome (status completed/failed), NOT a Harbor wall-clock interruption.
-    _run_ouroboros_task must RETURN such a summary (so run() sets reached_terminal_result=True and
-    the captured summary is not mislabeled captured_after_cancellation). A nonzero exit with NO
-    terminal summary (a genuine runner crash) still raises."""
+    """The runner exits 2 to signal a terminal infra_failed result: the task's real outcome, not Harbor's
+    interruption, so it is returned. A nonzero exit without a terminal summary is a crash and raises."""
     import asyncio
     from types import SimpleNamespace
     import devtools.benchmarks.terminal_bench.harbor_installed_agent as tb_agent
@@ -1980,6 +1977,9 @@ def test_run_ouroboros_task_terminal_nonzero_exit_is_not_interruption(tmp_path):
     class _Env:
         def __init__(self, return_code, stdout):
             self._rc, self._out = return_code, stdout
+
+        async def upload_file(self, *_args):
+            pass
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             return SimpleNamespace(return_code=self._rc, stdout=self._out, stderr="")
@@ -2019,7 +2019,7 @@ def test_terminal_bench_network_preflight_supports_openai_compatible(tmp_path, m
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -2061,7 +2061,7 @@ def test_terminal_bench_adapter_forwards_gigachat_and_preflights_direct_provider
 
         async def exec(self, *, command, timeout_sec=None, env=None, cwd=None):
             self.command = command
-            script = command.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            script = command.split("python3 -I - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
             stdout = io.StringIO()
             code = 0
             try:
@@ -2099,11 +2099,14 @@ def test_terminal_bench_adapter_refuses_container_secret_injection_by_default(tm
         agent._enforce_container_secret_policy(injected)
 
 
-def test_terminal_bench_task_body_uses_top_level_actor_id():
-    runner = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
-    assert '"actor_id": "harbor-terminal-bench"' in runner
-    assert '"metadata": {"source": "terminal-bench", "delegation_role": "root"}' in runner
-    assert '"metadata": {"actor_id": "harbor-terminal-bench"' not in runner
+def test_terminal_bench_task_body_uses_top_level_actor_id(tmp_path):
+    from devtools.benchmarks.harbor_agent.container_task_runner import build_task_body
+    from devtools.benchmarks.terminal_bench.harbor_installed_agent import OuroborosTerminalBenchAgent
+
+    agent = OuroborosTerminalBenchAgent(logs_dir=tmp_path)
+    body = build_task_body("Do it.", {"workspace_dir": "/app", "task_fields": agent.task_fields})
+    assert (body["actor_id"], body["source"]) == ("harbor-terminal-bench", "terminal-bench")
+    assert body["metadata"] == {"source": "terminal-bench", "delegation_role": "root"}
 
 
 @pytest.mark.skipif(not _BASH_CAPTURE_AVAILABLE, reason="capture_patch.sh is a POSIX shell helper; Python wrappers are covered separately")
@@ -2569,6 +2572,16 @@ def test_terminal_bench_smoke_writes_manifest_and_planned_ledger(tmp_path, monke
     assert all(row["official_eval_status"] == "not_run" for row in rows)
 
 
+#: Terminal-Bench 2.1 through the smoke launcher; test_tb41.py has 4.1, which is counted by the disclosure ledger.
+_TB21 = ("--dataset", "terminal-bench/terminal-bench-2-1")
+
+
+def _instead_of_harbor(monkeypatch, launcher, run):
+    """``run(cmd, cwd=..., env=...)`` instead of Harbor and of any other command that the launcher starts."""
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    monkeypatch.setattr(launcher, "run_harbor", lambda cmd, **options: run(cmd, **options).returncode)
+
+
 def _write_harbor_smoke_job(
     job_dir: Path,
     trials: list[tuple[str, str, float | None, str | None]],
@@ -2733,10 +2746,10 @@ def test_terminal_bench_smoke_selects_only_its_own_job_result(
             _write_harbor_smoke_job(run_root / job_name, [("synthetic-org/task-a", "task-a__own2222", 0.0, None)])
         return subprocess.CompletedProcess(cmd, harbor_exit)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys, "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--execute"],
     )
 
@@ -2775,7 +2788,7 @@ def test_terminal_bench_smoke_links_rows_to_per_invocation_manifest(tmp_path, mo
         _write_harbor_smoke_job(job_dir, [("synthetic-org/task-a", "task-a__aa11bb2", reward, None)])
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     ledgers = [run_root / "idx-1.jsonl", run_root / "idx-2.jsonl"]
     for flag, ledger in (("--force-build", ledgers[0]), ("--no-force-build", ledgers[1])):
         monkeypatch.setattr(sys, "argv", [
@@ -2826,9 +2839,9 @@ def test_terminal_bench_smoke_repeated_attempts_mixed_and_unscored(tmp_path, mon
             _write_harbor_smoke_job(root / cmd[cmd.index("--job-name") + 1], trials)
             return subprocess.CompletedProcess(cmd, 0)
 
-        monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+        _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
         monkeypatch.setattr(sys, "argv", [
-            "run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(root),
+            "run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(root),
             "--task", "synthetic-org/task-a", "-k", "2", "--execute",
         ])
         rc = harbor_smoke.main()
@@ -2875,7 +2888,7 @@ def test_terminal_bench_explicit_execute_uses_requested_denominator(tmp_path, mo
         ])
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -2902,11 +2915,11 @@ def test_terminal_bench_explicit_execute_rejects_unexpected_observed_task(tmp_pa
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--execute"],
     )
 
@@ -2930,11 +2943,11 @@ def test_terminal_bench_explicit_execute_rejects_missing_requested_task(tmp_path
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root),
+        ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root),
          "--task", "synthetic-org/task-a", "--task", "synthetic-org/task-b", "--execute"],
     )
 
@@ -2957,7 +2970,7 @@ def test_terminal_bench_execute_fails_closed_on_unparseable_harbor_result(tmp_pa
         result.write_text(json.dumps({"unexpected": "shape"}), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root), "--execute"])
 
     assert harbor_smoke.main() == 2
@@ -2979,8 +2992,8 @@ def test_terminal_bench_execute_fails_closed_on_partial_deterministic_result(tmp
         )
         return subprocess.CompletedProcess(cmd, 0)
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", "--run-root", str(run_root), "--n-tasks", "2", "--execute"])
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
+    monkeypatch.setattr(sys, "argv", ["run_harbor_smoke.py", "--allow-dirty-seed", *_TB21, "--run-root", str(run_root), "--n-tasks", "2", "--execute"])
 
     assert harbor_smoke.main() == 2
     rows = [json.loads(line) for line in (run_root / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -2997,7 +3010,7 @@ def test_terminal_bench_execute_writes_ledger_when_harbor_invocation_fails(tmp_p
     def fake_run(cmd, cwd=None, env=None):
         raise FileNotFoundError("harbor missing")
 
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", fake_run)
+    _instead_of_harbor(monkeypatch, harbor_smoke, fake_run)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -3343,12 +3356,15 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
 
     class FakeResult:
         return_code = 0
-        stdout = '{"return_code": 0}\n'
+        stdout = json.dumps({"return_code": 0, "dir": "/tmp/ws'; touch /tmp/pwn; echo '"}) + "\n"
         stderr = ""
 
     class FakeEnvironment:
         def __init__(self):
             self.calls = []
+
+        async def upload_file(self, *_args):
+            pass
 
         async def exec(self, **kwargs):
             self.calls.append(kwargs)
@@ -3359,23 +3375,18 @@ def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
     environment = FakeEnvironment()
 
     asyncio.run(agent._resolve_workspace_dir(environment))
-    asyncio.run(agent._ensure_workspace_git_root(environment))
+    assert environment.calls[0]["command"].endswith(f" workspace --git init -- {shlex.quote(hostile)}")
     summary = asyncio.run(agent._run_ouroboros_task(environment, {}))
 
     assert summary["return_code"] == 0
-    quoted = shlex.quote(hostile)
-    assert environment.calls[0]["command"] == f"test -d {quoted}"
-    git_command = environment.calls[1]["command"]
-    assert f"workspace_dir={quoted}" in git_command
-    assert "cd \"$workspace_dir\"" in git_command
     runner_command = environment.calls[-1]["command"]
     assert "container_task_runner.py run" in runner_command
     assert hostile not in runner_command.splitlines()[-1]  # never shell-interpolated onto the runner command line
     runner_cfg = json.loads((tmp_path / "runner-config.json").read_text(encoding="utf-8"))
     assert runner_cfg["workspace_dir"] == hostile
     assert 880 <= runner_cfg["task_timeout"] <= 885  # 900 - _DEADLINE_SAFETY_SEC (15)
-    runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "terminal_bench" / "container_task_runner.py").read_text(encoding="utf-8")
-    assert '"service_teardown": "keep"' in runner_src
+    runner_src = (REPO_ROOT / "devtools" / "benchmarks" / "harbor_agent" / "container_task_runner.py").read_text(encoding="utf-8")
+    assert agent.task_fields["service_teardown"] == "keep"
     assert 'task_body["timeout_sec"] = task_timeout' in runner_src
     compile(runner_src, "container_task_runner.py", "exec")
 
@@ -3550,7 +3561,7 @@ def test_run_tb_image_build_choice_is_the_same_in_preview_and_execution(
         }), encoding="utf-8")
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, write_trial, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, write_trial, unexpected))
     argvs, configs = {}, {}
     for mode, extra in (("preview", []), ("execute", ["--execute"])):
         root = tmp_path / mode
@@ -3620,7 +3631,7 @@ def test_terminal_bench_smoke_image_build_choice_is_the_same_in_preview_and_exec
         return [token.replace(job_name, "<job>") for token in _without_root(cmd, root)]
 
     calls, unexpected = [], []
-    monkeypatch.setattr(harbor_smoke.subprocess, "run", _fake_harbor(calls, write_result, unexpected))
+    _instead_of_harbor(monkeypatch, harbor_smoke, _fake_harbor(calls, write_result, unexpected))
     argvs, job_names = {}, {}
     for mode, extra in (("preview", []), ("execute", ["--execute"])):
         root = tmp_path / mode
@@ -3752,7 +3763,7 @@ def test_run_tb_reads_only_its_own_harbor_job(
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     root = (tmp_path / "run").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     for job, reward in before.items():
         _harbor_job_trial(jobs / job, reward)
     base_args = []
@@ -3778,7 +3789,7 @@ def test_run_tb_reads_only_its_own_harbor_job(
         return harbor_exit
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert run_tb.main([
         "--model", "example/model", "--k", "1", "--allow-low-k", "--allow-dirty-seed",
         "--harbor-bin", "fake-harbor", "--task", "sample-task", "--run-root", str(root),
@@ -3841,7 +3852,7 @@ def test_run_tb_harbor_job_dir_boundary_and_pre_dispatch_refusal(tmp_path, monke
     settings.write_text("{}", encoding="utf-8")
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: (_ for _ in ()).throw(AssertionError("probed")))
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, lambda _argv: 0, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, lambda _argv: 0, unexpected))
     for idx, bad in enumerate((None, "sub/..", "../outside")):
         root = tmp_path / f"refused-{idx}"
         base = tmp_path / f"bad-{idx}.json"
@@ -3874,7 +3885,7 @@ def test_run_tb_refuses_to_restart_named_harbor_job_in_a_new_model_directory(
 
     root = tmp_path / "run"
     submission = tmp_path / "submission"
-    models = submission / "submissions" / "terminal-bench" / "2.1"
+    models = submission / "submissions" / "terminal-bench" / "4.1.0"
     job_name = "saved/named-job"
     old_job = models / old_component / "job" / job_name
     _harbor_job_trial(old_job, 1.0)
@@ -3897,7 +3908,7 @@ def test_run_tb_refuses_to_restart_named_harbor_job_in_a_new_model_directory(
     base.write_text(json.dumps({"job_name": job_name}), encoding="utf-8")
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: "fake-harbor 0.0.0")
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, lambda _argv: 0, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, lambda _argv: 0, unexpected))
 
     with monkeypatch.context() as fs:
         if denied:
@@ -3968,7 +3979,7 @@ def test_run_tb_counts_only_new_or_changed_trials_of_a_resumed_named_job(
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     root = (tmp_path / "run").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     job = jobs if job_name in ("", ".") else jobs / job_name
 
     def write_entry(trial, reward):
@@ -4015,7 +4026,7 @@ def test_run_tb_counts_only_new_or_changed_trials_of_a_resumed_named_job(
         return harbor_exit
 
     calls, unexpected = [], []
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert run_tb.main([
         "--model", "example/model", "--k", "5", "--allow-dirty-seed",
         "--harbor-bin", "fake-harbor", "--task", "sample-task", "--run-root", str(root),
@@ -4080,7 +4091,7 @@ def test_run_tb_named_job_never_claims_leaderboard_valid_and_preview_is_not_resu
 
     # Explicit name: plant a sibling job dir and an empty dir — neither is a resume.
     root = (tmp_path / "named").resolve()
-    jobs = root / "submission" / "submissions" / "terminal-bench" / "2.1" / "ouroboros__example-model" / "job"
+    jobs = root / "submission" / "submissions" / "terminal-bench" / "4.1.0" / "ouroboros__example-model" / "job"
     _harbor_job_trial(jobs / "sibling-job", 1.0)
     (jobs / "sibling-job" / "result.json").write_text(json.dumps({"stats": {"evals": {}}}), encoding="utf-8")
     own_dir = jobs if job_name == "." else jobs / job_name
@@ -4111,7 +4122,7 @@ def test_run_tb_named_job_never_claims_leaderboard_valid_and_preview_is_not_resu
     def write_trial(_argv):
         _harbor_job_trial(own_dir, 1.0, "sample-task__1")
 
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, write_trial, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, write_trial, unexpected))
     assert run_tb.main([*common, "--execute"]) == 0
     assert unexpected == [] and len(calls) == 1 and "--no-force-build" in calls[0]
     executed = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))["extra"]
@@ -4151,7 +4162,7 @@ def test_run_tb_dispatches_the_job_config_its_own_command_names(tmp_path, monkey
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     monkeypatch.chdir(tmp_path)  # no --run-root: all overlapping launches use the default one under here
-    run_root = (tmp_path / "tb21_ouroboros_run").resolve()
+    run_root = (tmp_path / "tb41_ouroboros_run").resolve()
 
     def launch(force_build, *extra):
         base = tmp_path / f"base-{str(force_build).lower()}.json"
@@ -4183,7 +4194,7 @@ def test_run_tb_dispatches_the_job_config_its_own_command_names(tmp_path, monkey
 
     calls, unexpected = [], []
     monkeypatch.setattr(run_tb, "harbor_version", harbor_version)
-    monkeypatch.setattr(run_tb.subprocess, "run", _fake_harbor(calls, harbor_run, unexpected))
+    _instead_of_harbor(monkeypatch, run_tb, _fake_harbor(calls, harbor_run, unexpected))
     assert launch(True, "--execute") == 0
     assert overlapping == ["started", 0] and unexpected == [] and len(calls) == 2
 
@@ -4361,7 +4372,7 @@ def test_bench_template_scaffold_defaults_v655(tmp_path):
     assert set(_WEB_TOOLS) <= set(allowing._disabled_tools())
     allowing.disable_agent_web = False
     assert allowing._disabled_tools() == ["claude_code_edit"]
-    assert OuroborosTerminalBenchAgent._DEADLINE_SAFETY_SEC == 15
+    assert agent.deadline_safety_sec == 15
     assert OuroborosTerminalBenchAgent._FINALIZATION_GRACE_SEC == 15
 
     bench_root = _pathlib.Path(__file__).resolve().parents[1] / "devtools" / "benchmarks"

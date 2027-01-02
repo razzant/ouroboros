@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import pytest
 
-from devtools.benchmarks.terminal_bench.atif import build_trajectory, write_trajectory
+from devtools.benchmarks.harbor_agent.atif import build_trajectory, write_trajectory
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:

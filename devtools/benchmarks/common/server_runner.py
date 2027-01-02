@@ -12,7 +12,7 @@ supervisor tick inside ``server.py`` (``apply_pending_request`` +
 ``enqueue_evolution_task_if_needed``); ``ouroboros run`` is a thin HTTP client.
 
 Model: tests/test_ui_smoke_playwright.py::direct_server_with_data +
-devtools/benchmarks/terminal_bench/harbor_installed_agent.py.
+devtools/benchmarks/harbor_agent/agent.py.
 """
 from __future__ import annotations
 

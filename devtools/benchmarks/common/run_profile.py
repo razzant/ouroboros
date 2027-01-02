@@ -454,7 +454,8 @@ def clone_checkout(repo: pathlib.Path, clone: pathlib.Path) -> int:
 
 _WORDS = frozenset(
     "nano low max none minimal medium high xhigh ultra light advanced pro cyber_pro full off on auto swarm required "
-    "true false inline caption ddgs openai openrouter anthropic deepseek unlimited resilience".split())
+    "true false inline caption ddgs openai openrouter anthropic deepseek unlimited resilience "
+    "chat_completions responses".split())
 _WORD_EFFORTS = frozenset({"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 _CONTEXT, _SEARCH, _RECHECK = "OUROBOROS_CONTEXT_MODE", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_MODEL_SAFETY_RECHECK"
 _MODEL_KEYS = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS", "OUROBOROS_MODEL_SAFETY",
@@ -471,7 +472,7 @@ _STARTERS, _ROSTER = "OUROBOROS_STARTER_SKILLS", "OUROBOROS_SUBAGENTS"
 # Published when a document carries them, but no server is compared on them.
 _LOCAL_WORDS = ("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_FALLBACK",
                 "USE_LOCAL_CONSCIOUSNESS", "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS", "OUROBOROS_OR_PROVIDER",
-                "OUROBOROS_RETURN_REASONING")
+                "OUROBOROS_RETURN_REASONING", "OPENAI_API_SURFACE")
 _LOCAL_NUMBERS = ("OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD", "OUROBOROS_TASK_IDLE_TIMEOUT_SEC", "MCP_TOOL_TIMEOUT_SEC")
 _CADENCE = "OUROBOROS_POST_TASK_EVOLUTION_CADENCE"
 OBSERVED_KEYS = (*_MODEL_KEYS, *_WORD_KEYS, *_NUMBER_KEYS, _CADENCE, _STARTERS, _ROSTER)
@@ -681,7 +682,7 @@ _UNREAD = object()  # in a ``raw`` reading: the setting applies and the server d
 def observe_server(base_url: str, *, expected: Mapping[str, Any] | None = None, chosen: Iterable[str] = (),
                    data_root: pathlib.Path | None = None, attached: bool = False,
                    no_web: str | Iterable[str] | None = None, skills_root: pathlib.Path | None = None,
-                   timeout: float = 30, fixed_model: str = "",
+                   timeout: float = 30, fixed_model: str = "", task_mcp: bool = False,
                    raw: dict[str, Any] | None = None, raw_routing: bool = False) -> dict[str, Any]:
     """Read-only facts about the server at ``base_url``. Nothing is assumed when a fact is absent.
 
@@ -816,7 +817,11 @@ def observe_server(base_url: str, *, expected: Mapping[str, Any] | None = None, 
         out["refuse"].append("no_main_model")
     if no_web is not None and "another_data_root" not in out["refuse"]:
         out["open_web_routes"] = _served_web_routes(base_url, served, no_web, skills_root or data_root, timeout)
-        out["refuse"] += [f"web:{door}" for door in out["open_web_routes"]]
+        # A benchmark may supply task servers to its own isolated instance. No other route is exempt.
+        allowed = {"mcp_servers"} if task_mcp else set()
+        if task_mcp:
+            out["declared_web_routes"] = [f"web:{door}" for door in out["open_web_routes"] if door in allowed]
+        out["refuse"] += [f"web:{door}" for door in out["open_web_routes"] if door not in allowed]
     running = state.get("runtime_mode")
     out["running_runtime_mode"] = running if isinstance(running, str) and running in _RUNTIME_MODES else "unknown"
     desired = out["settings"].get("OUROBOROS_RUNTIME_MODE")
@@ -972,11 +977,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     seen = observe_server(args.url, expected=expected, chosen=[k for k in expected if k in document or k in os.environ],
                           data_root=pathlib.Path(args.data_root) if args.data_root else None, no_web=args.no_web,
-                          skills_root=pathlib.Path(args.skills_root) if args.skills_root else None)
-    if args.task_mcp and args.no_web is not None and flag_value(document.get("MCP_ENABLED")):
-        # CoWork supplies its own task servers to the isolated instance. No other web route is exempt.
-        seen["declared_web_routes"] = [door for door in seen["refuse"] if door == "web:mcp_servers"]
-        seen["refuse"] = [door for door in seen["refuse"] if door != "web:mcp_servers"]
+                          skills_root=pathlib.Path(args.skills_root) if args.skills_root else None,
+                          task_mcp=args.task_mcp and flag_value(document.get("MCP_ENABLED")))
     if args.output:
         write_json(pathlib.Path(args.output), seen)
     else:
