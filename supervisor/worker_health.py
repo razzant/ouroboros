@@ -295,6 +295,144 @@ def _ending_left_the_dead_slot(job: dict) -> bool:
             and task_id not in _pool().RUNNING and not w.proc.is_alive())
 
 
+def _presence_successor_without_start(root: pathlib.Path, task: dict, task_id: str,
+                                      current: Optional[dict]) -> Optional[tuple[str, dict]]:
+    """The successor a dead carrier had claimed but never started, or None.
+
+    A Presence carrier's slot keeps the event's original id, but ``run_presence_turn`` follows
+    ``presence_retry_next`` and claims the successor before writing its ``running`` row. A death in
+    that window leaves the predecessor's terminal refusal beside no successor row at all: the
+    refusal is the previous attempt's, not the dead worker's result. Only a successor with no
+    durable start (or a never-began placeholder) names that window; a successor that recorded a
+    terminal, or any started row, keeps its own custody. An unreadable successor proves nothing
+    and defers the job, as a predecessor's terminal never may be published over it.
+    """
+    from ouroboros.presence_runner import _successor_id
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result, presence_turn_never_began
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    if not isinstance(current, dict) or not (task.get("_presence_turn") or str(task.get("type") or "") == "presence"):
+        return None
+    if str(current.get("status") or "") != "failed" or str(current.get("reason_code") or "") != "resource_refusal_no_resend":
+        return None
+    current_id, row = task_id, current
+    visited: set[str] = set()
+    while True:
+        next_id = str(row.get("presence_retry_next") or "")
+        if not next_id:
+            break
+        if next_id in visited or next_id != _successor_id(current_id):
+            return None  # a link the worker never could have claimed: leave the predecessor's custody alone
+        visited.add(next_id)
+        try:
+            successor = load_task_result(root, next_id, strict=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise TerminalFileRecoveryPending("presence successor result is unreadable") from exc
+        if not successor or presence_turn_never_began(successor):
+            return next_id, successor or {}
+        current_id, row = next_id, successor
+    if str(row.get("status") or "") in _TRULY_TERMINAL_STATUSES:
+        return None  # the successor recorded its own result before it died; that result stands
+    return current_id, row
+
+
+def _presence_successor_heard(root: pathlib.Path, task: dict, task_id: str, successor_id: str,
+                              current: Optional[dict]) -> bool:
+    """Whether this event was recorded as heard, so a successor with no start is a settled silence, not a loss.
+
+    The heard fact lives on the captured arrival (the original id); the successor's own id is
+    checked too, as a heard replay can name either. An unreadable dialogue store proves nothing:
+    the job defers instead of counting a legitimate heard event as a worker death.
+    """
+    from ouroboros.place_arrivals import heard_replay
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+
+    metadata = current.get("metadata") if isinstance(current, dict) and isinstance(current.get("metadata"), dict) else {}
+    identity = str(metadata.get("presence_event_identity") or (task.get("metadata") or {}).get("presence_event_identity") or "")
+    if not identity:
+        return False
+    try:
+        return heard_replay(root, task_id, identity) is not None or heard_replay(root, successor_id, identity) is not None
+    except Exception as exc:
+        raise TerminalFileRecoveryPending("presence heard record is unreadable") from exc
+
+
+def _recover_presence_successor_without_start(job: dict, queue: Any, root: pathlib.Path, task: dict,
+                                              task_id: str, successor_id: str) -> None:
+    """Crash policy for a carrier that died before its claimed successor's start.
+
+    The predecessor's refusal and proof stay exactly as written: every durable write and the
+    crash count belong to the successor, while the queue row (and its host waiter) stays under
+    the slot's original id, whose next carrier resolves the successor again. Within the one
+    retry the lane is re-admitted at its next attempt with the crash counted on the row; past
+    it the successor terminalizes as a crash and the slot's task_done releases the conversation.
+    """
+    from ouroboros.model_wait import fold_running_clock, stamp_execution_handoff
+    from supervisor.worker_owner_wait import has_owner_wait_checkpoint
+
+    w, meta, wid, exitcode = job["worker"], job["meta"], job["worker_id"], job["exitcode"]
+    attempt = int(task.get("_attempt") or job.get("attempt") or 1)
+    parked, _budget_pausing = _complete_exact_budget_pause_after_death(job, root, task, task_id, attempt)
+    if parked:
+        return
+    crashes = int(task.get("_worker_crashes") or 0) + 1
+    replay_unsafe = not getattr(w, "active_capacity", True) or has_owner_wait_checkpoint(meta, attempt)
+    cost_fields = functools.cache(lambda: _pool().reconstruct_task_cost(successor_id, fields=True))
+    if crashes > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
+        closed = execution_close(task, meta, now=job.get("observed_dead_at"))
+        reason_code = crash_terminal(root, task, successor_id, attempt, budget_pausing=False,
+                                     replay_unsafe=replay_unsafe, exitcode=exitcode,
+                                     cost_fields=cost_fields(), closed=closed)
+        if reason_code:
+            with _queue_lock:
+                if _dead_job_is_current(job):
+                    _pool().RUNNING.pop(task_id, None)
+            _emit_task_done_terminal(task, task_id, "failed", reason_code=reason_code,
+                                     cost_fields=cost_fields())
+        return
+    retry_task = dict(task)
+    retry_task["_attempt"], retry_task["_worker_crashes"] = attempt + 1, crashes
+    fold_running_clock(retry_task, meta)
+    stamp_execution_handoff(retry_task, meta, now=job.get("observed_dead_at"))
+    from ouroboros.delegate_recovery import prepare_worker_crash_handoff, veto_worker_retry_handoff
+
+    recovery_handoff = prepare_worker_crash_handoff(root, retry_task, old_attempt=attempt,
+                                                    new_attempt=attempt + 1, worker_id=wid,
+                                                    exitcode=exitcode if isinstance(exitcode, int) else None)
+    admitted = _readmit_crash_retry(job, queue, retry_task, attempt)
+    if admitted is None:
+        return
+    if isinstance(admitted, dict) and admitted.get("lane") == "conversation":
+        from supervisor.conversation_lane import dispatch_admitted_turn
+
+        try:
+            dispatch_admitted_turn(admitted)  # outside Q: the retry's barrier, then its carrier
+        except Exception:
+            log.warning("Lane retry of %s admitted; its carrier could not start now (the lane's next pass retries)",
+                        task_id, exc_info=True)
+    admission_block = str(admitted.get("_admission_blocked") or "") if isinstance(admitted, dict) else ""
+    if admission_block:
+        veto_worker_retry_handoff(root, successor_id, recovery_handoff, admission_block)
+        reason_code = "worker_crash_retry_admission_blocked"
+        try:
+            from ouroboros.task_results import STATUS_FAILED, write_task_result
+
+            write_task_result(root, successor_id, STATUS_FAILED,
+                              result="Worker crashed and its retry was blocked by the active "
+                                     f"{admission_block} admission fence.",
+                              reason_code=reason_code,
+                              outcome_axes=terminal_outcome_axes(
+                                  lifecycle=STATUS_FAILED, execution=EXECUTION_INFRA_FAILED,
+                                  reason_code=reason_code, review_trigger="worker_terminal"),
+                              **cost_fields(), **execution_close(task, meta, now=job.get("observed_dead_at")))
+        except Exception:
+            log.debug("Failed to terminalize admission-blocked presence successor %s", successor_id, exc_info=True)
+        with _queue_lock:
+            if _dead_job_is_current(job):
+                _pool().RUNNING.pop(task_id, None)
+        _emit_task_done_terminal(task, task_id, "failed", reason_code=reason_code, cost_fields=cost_fields())
+
+
 def recover_confirmed_dead_worker(job: dict) -> None:
     """Recover exact saved terminal bytes before applying the old crash policy.
 
@@ -360,6 +498,12 @@ def recover_confirmed_dead_worker(job: dict) -> None:
                 _retire_dead_model_consumers(job)
         if ended:
             pass  # its own ending settled it meanwhile
+        elif (successor := _presence_successor_without_start(root, task, task_id, current)) is not None \
+                and not _presence_successor_heard(root, task, task_id, successor[0], current):
+            # The dead worker was executing the claimed successor, not the predecessor whose
+            # terminal this slot's id still names: count the loss against that attempt and
+            # leave the predecessor's refusal (and its proof) exactly as written.
+            _recover_presence_successor_without_start(job, queue, root, task, task_id, successor[0])
         elif ready:
             if notice_frame := prepared.get("resume_notice"):
                 # The worker died before handing over either frame. The outbox already owns this send.
