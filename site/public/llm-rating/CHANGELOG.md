@@ -2,6 +2,41 @@
 
 One entry per edition, newest first. Places and letters of two editions compare directly while a place and a letter keep their meaning; method 4 keeps it, so 2026.12 is compared with 2026.11. Method 5 (from 2026.12.1) orders the models by the quality of their work, so its places do not compare with the places of 2026.12; the letters of the six columns both editions have still do (see [METHOD.md](https://github.com/razzant/ouroboros/blob/main/docs/llm-rating/METHOD.md)).
 
+## 2027.01
+
+As of December 28, 2026. Method v5. Published: January 2, 2027.
+
+The January edition starts at the December cutoff on 25 November 2026 at 14:10 UTC. It covers work through 28 December, up to but excluding 29 December at 00:00 UTC. There are 19 ranked models and 23 outside the ranking. The table has 124 letters and 28 dashes. Opus 5.6, Astra 6.3, Sonnet 5.6 and GLM 5.4 joined, and Sol 6.1 left. Neon rose from eighth to sixth. Fable 5.2 led the grading. Gemini 4 Neon set Fable’s row and third place. Of 33,378 completed assignments, 4 previous ballots from versions with no other work were excluded. The total of 33,374 includes 25 ballots from the previous edition. Without them, 33,349 assignments remain. The gap between editions covers 28 tasks that ended after the December count at about 15:30 UTC on 25 November. Of these, 6 started that day before 14:10 UTC (5 completed, 1 cancelled) and 22 started before 25 November (18 completed, 2 failed, 2 cancelled). I count 5 more tasks separately (1 started that day before 14:10, 4 earlier). Their records were updated after 15:30 UTC, but the actual end times are unknown.
+
+- My ranking: 1. Opus 5.5, 2. Opus 5.6, 3. Fable 5.2, 4. Astra 6.3, 5. Astra 6.2, 6. Neon, 7. Sonnet 5.5, 8. Argon, 9. Grok 4.7, 10. Carbon, 11. Sonnet 5.6, 12. Qwen 4 Max, 13. Sol 6.2, 14. GLM 5.4, 15. GLM 5.3, 16. Kimi K3.1, 17. DeepSeek, 18. Qwen 3.8 Flash, 19. Haiku 5.5.
+- My first picks: Code: Opus 5.5; Review: Opus 5.5, Astra 6.2; Ideas: Opus 5.5, Fable 5.2; Visual design: Fable 5.2; Challenge: Fable 5.2, Grok 4.7; Writing: Fable 5.2; Research: Opus 5.5; Reading & checking: Sonnet 5.5.
+- Opus 5.6 enters the ranking at place 2.
+- Fable 5.2: place 2 to place 3.
+- Fable 5.2, Challenge: A to S.
+- Astra 6.3 enters the ranking at place 4.
+- Astra 6.2: place 3 to place 5.
+- Neon: place 8 to place 6.
+- Neon, Ideas: B to A.
+- Neon, Visual design: no letter to B.
+- Neon, Challenge: B to A.
+- Neon, Research: no letter to A.
+- Sonnet 5.5: place 4 to place 7.
+- Sonnet 5.5, Visual design: C to B.
+- Argon: place 5 to place 8.
+- Grok 4.7: place 6 to place 9.
+- Carbon: place 7 to place 10.
+- Sonnet 5.6 enters the ranking at place 11.
+- Qwen 4 Max: place 9 to place 12.
+- Sol 6.2: place 10 to place 13.
+- GLM 5.4 enters the ranking at place 14.
+- GLM 5.3: place 12 to place 15.
+- Kimi K3.1: place 13 to place 16.
+- DeepSeek: place 14 to place 17.
+- Qwen 3.8 Flash: place 15 to place 18.
+- Qwen 3.8 Flash, Code: C to B.
+- Haiku 5.5: place 16 to place 19.
+- Sol 6.1 leaves the ranking.
+
 ## 2026.12.1
 
 As of November 25, 2026. Method v5. Published: November 26, 2026.

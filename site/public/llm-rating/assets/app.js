@@ -86,7 +86,10 @@
     }
     return out;
   }
-  function raw(key) { var e = STR[key]; return e ? (e[state.lang] || e.en || '') : key; }
+  function raw(key) {
+    var e = (state.E && STR[state.E.edition + ':' + key]) || STR[key];
+    return e ? (e[state.lang] || e.en || '') : key;
+  }
   function t(key, vars) { return vars ? fmt(raw(key), vars) : raw(key); }
   function forms(key, n) { return plural(n, raw(key).split('|')); }
   function compact(n) {
@@ -108,12 +111,14 @@
   function dateDay(iso) { var d = ymd(iso), m = months('months_long')[d[1] - 1]; return ru() ? d[2] + ' ' + m : m + ' ' + d[2]; }
   function dateRange(a, b, year) {
     var x = ymd(a), y = ymd(b), mo, s;
+    mo = months(ru() ? 'months_long' : 'months_short');
+    if (year && x[0] !== y[0]) {   // over a New Year both years are named
+      return [x, y].map(function (d) { return ru() ? d[2] + ' ' + mo[d[1] - 1] + ' ' + d[0] : mo[d[1] - 1] + ' ' + d[2] + ', ' + d[0]; }).join(' – ');
+    }
     if (ru()) {
-      mo = months('months_long');
       s = (x[0] === y[0] && x[1] === y[1]) ? x[2] + '–' + y[2] + ' ' + mo[x[1] - 1] : x[2] + ' ' + mo[x[1] - 1] + ' – ' + y[2] + ' ' + mo[y[1] - 1];
       return s + (year ? ' ' + y[0] : '');
     }
-    mo = months('months_short');
     s = (x[0] === y[0] && x[1] === y[1]) ? mo[x[1] - 1] + ' ' + x[2] + '–' + y[2] : mo[x[1] - 1] + ' ' + x[2] + ' – ' + mo[y[1] - 1] + ' ' + y[2];
     return s + (year ? ', ' + y[0] : '');
   }
@@ -174,10 +179,10 @@
     var meta = doc.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', th === 'dark' ? '#0d0b0f' : '#ffffff');
   }
-  // the editions list and the earlier editions read the remembered choice, so a link to them from the English rating names
-  // English when Russian is remembered
+  // the editions list and the earlier editions read the remembered choice, so a link to them from an English page names
+  // English when Russian is remembered: the reader keeps the language of the page they came from
   function withLang(href) {
-    var plain = state.lang === 'en' && !(ADDRESS && stored(LANG_KEY) === 'ru');
+    var plain = state.lang === 'en' && stored(LANG_KEY) !== 'ru';
     return plain ? href : href + (href.indexOf('?') < 0 ? '?' : '&') + 'lang=' + state.lang;
   }
 
@@ -345,9 +350,9 @@
   function chip(g, cls) { return '<span class="t t-' + (g || 'N') + (cls ? ' ' + cls : '') + '">' + (g || '–') + '</span>'; }
   function chipWords(g) { return g ? g + ', ' + t('tier_' + g) : t('unrated_short'); }
   function legend() {
-    // method 5: a dash is a cell with no work that has an outcome; a ring marks a preliminary letter
+    // method 5: a dash is a cell with no work that has an outcome; a ring marks a letter with the ground open or role
     var extra = v5() ? '<li title="' + esc(t('nodata_long')) + '">' + chip(null) + esc(t('legend_nodata')) + '</li>' +
-      '<li title="' + esc(t('ground_open')) + '"><span class="t t-N g-open" aria-hidden="true"></span>' + esc(t('legend_open')) + '</li>' : '';
+      '<li title="' + esc(t('legend_open_long')) + '"><span class="t t-N g-open" aria-hidden="true"></span>' + esc(t('legend_open')) + '</li>' : '';
     return '<ul class="legend">' + state.E.scale.map(function (s) {
       return '<li title="' + esc(L(s.name)) + '">' + chip(s.id) + esc(t('card_tier_' + s.id)) + '</li>';
     }).join('') + extra + '</ul>';
@@ -362,19 +367,22 @@
   function gradeDisplay(g, x) {
     var open = x && (x.ground === 'open' || x.ground === 'role');
     var words = x && !g ? t('nodata_short') : chipWords(g);
-    return { cls: 't t-' + (g || 'N') + (open ? ' g-open' : ''), glyph: g || '–', words: words + (open ? '; ' + t('legend_open') : ''), preliminary: !!open };
+    return { cls: 't t-' + (g || 'N') + (open ? ' g-open' : ''), glyph: g || '–', words: words + (open ? '; ' + t('ring_' + x.ground) : ''), preliminary: !!open };
   }
   function cellBtn(kind, key, r, k, g, who, what, compared, x) {
     var d = gradeDisplay(g, x);
     return '<button class="' + d.cls + '" type="button" data-' + kind + '="' + esc(key) + '" data-r="' + r + '" data-k="' + k + '" aria-expanded="false" aria-label="' +
       esc(who + ', ' + what + ': ' + d.words + (compared ? '; ' + t('letter_compared') : '')) + '" title="' + esc(what + ': ' + d.words) + '">' + d.glyph + '</button>';
   }
+  // the authors of a pair that have a cell in its column. One rule for the words on a letter, the count under the table and
+  // the votes in the detail of a letter. The other author may have no cell there: it does not take the pair away from this one
+  function pairCells(p) {
+    return G[p.column] ? p.models.filter(function (id) { return M[id] && M[id].status === 'rated'; }) : [];
+  }
   function comparedColumns(E) {
     var columns = {};
     ((E.votes && E.votes.pairs) || []).forEach(function (p) {
-      if (!p.column || !p.letters || !G[p.column]) return;
-      var ids = columns[p.column] || (columns[p.column] = new Set());
-      p.models.forEach(function (id) { if (M[id] && M[id].status === 'rated') ids.add(id); });
+      pairCells(p).forEach(function (id) { (columns[p.column] || (columns[p.column] = new Set())).add(id); });
     });
     return columns;
   }
@@ -421,7 +429,7 @@
       });
     }
     var corner = '<div class="corner" role="columnheader"><span class="rk" aria-hidden="true">#</span><span>' + esc(t('corner')) + '</span></div>';
-    h.push('<div class="mx' + (v5(E) ? ' v5' : '') + '" data-group="' + esc(mode) + '" style="--tpl:' + tpl + '" role="table" aria-label="' + esc(t(v4(E) ? 'table_label_v4' : 'table_label')) + '">');
+    h.push('<div class="mx' + (v5(E) ? ' v5' : '') + (E.totals.models.rated > 17 ? ' dense' : '') + '" data-group="' + esc(mode) + '" style="--tpl:' + tpl + '" role="table" aria-label="' + esc(t(v4(E) ? 'table_label_v4' : 'table_label')) + '">');
     if (rating) {
       h.push('<div class="hr hr2" role="row">' + corner);
     } else {
@@ -617,7 +625,7 @@
     var V = E.votes, out = '';
     if (!V) return '';
     V.pairs.forEach(function (p, i) {
-      if (p.column !== gid || p.models.indexOf(m.id) < 0) return;
+      if (p.column !== gid || pairCells(p).indexOf(m.id) < 0) return;
       var names = pairNames(p), c = p.counts;
       var desc = L(p.description);
       out += '<li><b>' + esc(desc + ('.!?…'.indexOf(desc.slice(-1)) >= 0 ? '' : '.')) + '</b> ' + esc(names[0]) + ' ' + num(c.first) + ', ' + esc(names[1]) + ' ' + num(c.second) +
@@ -631,7 +639,7 @@
     var d = gradeDisplay(x.grade, v5(E) ? x : null);
     var badge = '<span class="' + d.cls + '" role="img" aria-label="' + esc(d.words) + '">' + d.glyph + '</span>';
     var description = x.grade ? t('tier_long_' + x.grade) : t('nodata_long');
-    if (d.preliminary) description += ' · ' + t('legend_open');
+    if (d.preliminary) description += ' · ' + t('ring_' + x.ground);
     return dhead(badge, esc(m.short) + ' · ' + esc(L(g.name)), esc(description) + '.') +
       '<div class="dg"><div class="dcol">' + why(x.reason) + (x.grade ? groundLine(E, x) : '') + columnVotes(E, m, g.id) +
       '<h4 class="in">' + esc(t('covers_title')) + '</h4><ul class="covers">' + covers + '</ul></div>' +
@@ -766,7 +774,7 @@
       items.push(t('how_reviewers'));
       items.push(t('how_cases_v4', { n: E.totals.cases }));
     }
-    items.push(t('how_volume', { from: dateDay(E.period.from), to: dateLong(E.period.to), versions: V.versions_with_work, finished: V.versions_with_finished_work,
+    items.push(t('how_volume', { from: (ymd(E.period.from)[0] === ymd(E.period.to)[0] ? dateDay : dateLong)(E.period.from), to: dateLong(E.period.to), versions: V.versions_with_work, finished: V.versions_with_finished_work,
       led: V.versions_leading_only, works: V.finished_works }));
     items.push(t('how_tokens_v4', { read: L(P.read_display), cache: Math.floor(100 * P.cache_share) + '%', written: L(P.written_display),
       since: dateLong(tok.since), life: L(tok.read_display).replace('+', ''), life_written: L(tok.written_display), definition: L(tok.definition) }));
@@ -855,7 +863,8 @@
         '<td class="mv-col">' + text + '</td></tr>';
     });
     C.left.forEach(function (x) {
-      left += '<li>' + t('ch_left_line', { name: M[x.model] ? M[x.model].name : x.name, rank: x.was.rank, id: prev, successor: x.successor && M[x.successor] ? M[x.successor].short : '' }) + '</li>';
+      var heir = M[x.successor];
+      left += '<li>' + t(heir ? 'ch_left_line' : 'ch_left_alone', { name: M[x.model] ? M[x.model].name : x.name, rank: x.was.rank, id: prev, successor: heir && heir.short }) + '</li>';
     });
     var bullets = (C.bullets || []).map(function (b) { return '<li>' + esc(L(b)) + '</li>'; }).join('');
     return '<section class="sec pad" id="changes" aria-labelledby="changes-h"><h2 id="changes-h">' + esc(C.title ? L(C.title) : t('changes_title', { id: prev })) + '</h2>' +
@@ -870,13 +879,22 @@
     if (st === 'counted' || st === 'partially_counted') return 'ok';
     return NOT_COUNTED.indexOf(st) >= 0 ? 'warn' : 'none';
   }
+  // my letters beside a pair. Where only one of the two has a letter in the column, the card shows that letter and says what
+  // stands in place of the other: it is outside the ranking, or its cell is a dash. No letter is filled in
+  function pairLetters(p, names) {
+    var g = G[p.column], cells = pairCells(p);
+    if (!g) return '';
+    var letters = p.letters || p.models.map(function (id) { return cells.indexOf(id) < 0 ? null : M[id].groups[g.id].grade; });
+    if (!letters[0] && !letters[1]) return '';
+    return '<p class="mine"><span class="lbl">' + t(letters[0] && letters[1] ? 'votes_my_letters' : 'votes_my_letter', { column: L(g.name) }) + '</span>' +
+      letters.map(function (letter, k) {
+        return '<span class="pm">' + (letter ? chip(letter) + esc(names[k]) :
+          esc(names[k]) + ' <small>' + esc(t(cells.indexOf(p.models[k]) < 0 ? 'votes_outside' : 'nodata_short')) + '</small>') + '</span>';
+      }).join('') + '</p>';
+  }
   function pairCard(p, i) {
-    var names = pairNames(p), c = p.counts, total = c.first + c.second + c.tie + c.abstain || 1, letters = '', verdict;
+    var names = pairNames(p), c = p.counts, total = c.first + c.second + c.tie + c.abstain || 1, letters = pairLetters(p, names), verdict;
     var seg = function (cls, n) { return n ? '<i class="vb ' + cls + '" style="flex:' + n + ' 0 0"></i>' : ''; };
-    if (p.letters && p.column && G[p.column]) {
-      letters = '<p class="mine"><span class="lbl">' + t('votes_my_letters', { column: L(G[p.column].name) }) + '</span>' +
-        '<span class="pm">' + chip(p.letters[0]) + esc(names[0]) + '</span><span class="pm">' + chip(p.letters[1]) + esc(names[1]) + '</span></p>';
-    }
     verdict = '<p class="verdict vd-' + p.verdict + '">' + esc(t('vd_' + p.verdict)) + '</p>';
     var extra = [];
     if (p.unverified_counted) extra.push(t('votes_unverified', { n: p.unverified_counted }));
@@ -892,8 +910,9 @@
   function votesSec(E) {
     var V = E.votes;
     if (!V) return '';
-    // Only name a prior table when the carried ballot metadata binds it to this revision.
-    var prev = E.carried && E.carried.votes_prior_table, counted = 0, notCounted = 0, none = 0, seen = 0, rows = '';
+    // the earlier table that voters may have had before them is named only where the data names it: a revision says it
+    // beside what it carries, an edition with a vote of its own says it in the vote
+    var prev = E.carried ? E.carried.votes_prior_table : V.prior_table_edition, counted = 0, notCounted = 0, none = 0, seen = 0, rows = '';
     var priorLabel = prev ? t('votes_col_prior', { id: prev }) : t('votes_col_prior_unnamed');
     V.voters.forEach(function (v) {
       var cls = ballotClass(v.status), m = M[v.model];
@@ -917,7 +936,7 @@
     }).join('');
     return '<section class="sec pad" id="votes" aria-labelledby="votes-h"><h2 id="votes-h">' + esc(t('votes_title')) + '</h2>' + carriedNote(E) +
       '<p class="note">' + esc(E.carried ? t('votes_note_rev', { id: E.carried.from }) : t('votes_note')) + '</p>' +
-      '<p class="vsum">' + esc(t('votes_summary', { asked: V.voters.length, counted: counted, not_counted: notCounted, none: none })) + (prev && seen ? ' ' + esc(t('votes_prior', { seen: seen, id: prev })) : '') + '</p>' +
+      '<p class="vsum">' + esc(t('votes_summary', { asked: V.voters.length, parsed: counted + notCounted, counted: counted, not_counted: notCounted, none: none })) + (prev && seen ? ' ' + esc(t('votes_prior', { seen: seen, id: prev })) : '') + '</p>' +
       '<h3 class="subh">' + esc(t('votes_pairs_title')) + '</h3><ol class="pairs">' + V.pairs.map(pairCard).join('') + '</ol>' +
       '<p class="why note">' + esc(t('votes_boundary')) + '</p>' +
       (anns ? '<h3 class="subh">' + esc(t('votes_checks_title')) + '</h3><p class="note">' + esc(t('votes_checks_note')) + '</p><ul class="anns">' + anns + '</ul>' : '') +
@@ -970,7 +989,7 @@
       '<p class="rvkey">' + t('rev_legend', { refuted: C.refuted }) + '</p>' +
       '<p class="quiet">' + esc(t('rev_totals', { reviews: C.reviews, remarks: C.remarks, confirmed: C.confirmed, open: C.open, refuted: C.refuted,
         properties: R.properties, works: R.works_with_properties, pairs: R.pairs })) + '</p>' +
-      '<p class="quiet">' + t('rev_answered', { assessed: R.assessed, list: answered.join('; ') }) + ub + '</p>' +
+      '<p class="quiet">' + t('rev_answered', { assessed: R.assessed, empty: R.control_without_findings ? fmt(raw('rev_answered_empty'), { n: R.control_without_findings }, true) : '', list: answered.join('; ') }) + ub + '</p>' +
       '<div class="revgrid"><div><h3 class="subh">' + esc(t('rev_advice_title')) + '</h3><ol class="advice">' + advice + '</ol></div>' +
       '<p class="why note">' + esc(t('rev_boundary', { remarks: C.remarks, reviews: C.reviews, open: C.open })) + '</p></div>' +
       '<h3 class="subh">' + esc(t('rev_examples_title')) + '</h3><ul class="examples">' + examples + '</ul></section>';
@@ -1141,12 +1160,13 @@
 
   // ---------- events
   // EN and RU as links: the address is taken now, with the fragment the reader has reached, and the choice is remembered
-  // for the editions list and the earlier editions
+  // for the editions list and the earlier editions. A click that opens another tab or window leaves this page, and the
+  // choice made on it, as they were
   function langLink(e) {
     var a = ADDRESS && e.target.closest('a[data-lang]');
     if (!a) return;
     a.href = ADDRESS(a.getAttribute('data-lang'));
-    if (e.type === 'click' || e.button === 1) store(LANG_KEY, a.getAttribute('data-lang'));   // the right button only opens a menu
+    if (e.type === 'click' && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) store(LANG_KEY, a.getAttribute('data-lang'));
   }
   ['click', 'auxclick', 'contextmenu'].forEach(function (type) { app.addEventListener(type, langLink); });
   app.addEventListener('click', function (e) {
