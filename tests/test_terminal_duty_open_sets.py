@@ -666,7 +666,7 @@ def test_unresolved_summary_changes_once_and_caps_one_row_for_300_candidates(env
     _terminal(env)
     row = _final(env, _attempt(env, provider='claudexor'))
     rows = [{**row, 'attempt_id': f'row-{index:03}'} for index in range(2)]
-    monkeypatch.setattr(usage_store, 'decode_attempts', lambda captured: list(rows))  # the open set the read captured
+    monkeypatch.setattr(usage_store, 'decode_attempts', lambda captured, **_: list(rows))  # the open set the read captured
     monkeypatch.setattr('ouroboros.llm_claudexor.recover_model_attempt', lambda *a, **kw: None)
     monkeypatch.setattr(duty, '_LAST_UNRESOLVED', {})
     def observed():
@@ -1006,6 +1006,92 @@ def test_upgrade_indexes_good_calls_and_reports_bad_json_without_losing_the_row(
         assert txn.expired_model_ids() == expected and txn.meta("expired_models_indexed")
 
 
+@pytest.mark.parametrize("damaged_task", ["system:vision", "review"])
+def test_partial_upgrade_keeps_unreadable_indexed_call_without_blocking_others(env, caplog, damaged_task):
+    from hashlib import sha256
+
+    from ouroboros import obligations, store
+    from ouroboros.claudexor_model_recovery import REVIEW_RECOVERY_SET
+    from ouroboros.observability import persist_call
+
+    expected = _expired_calls(env)
+    with usage_store.hold(env.root) as txn:
+        assert txn.expired_model_ids() == expected
+        calls = {txn.attempt(key)["task_id"]: key for key in expected}
+    damaged = calls[damaged_task]
+    healthy = next(iter(expected - {damaged}))
+    for task, key in calls.items():
+        persist_call(env.root, task_id=task, call_id=f"{key}_model_request",
+                     call_type="llm_claudexor_request", payload={}, keep_raw=True,
+                     manifest={"invocation_id": key, "operation_id": key})
+        raw = json.dumps({"outcome": "completed", "usage": {}, "cost": {"knowledge": "exact", "cashUsd": 0.4}})
+        persist_call(env.root, task_id=task, call_id=f"{key}_model_response",
+                     call_type="llm_claudexor_response", keep_raw=True, payload={"result_json_utf8": raw},
+                     manifest={"invocation_id": key, "operation_id": key, "operation_state": "succeeded",
+                               "dispatch_state": "response_received",
+                               "response_ref": {"sha256": "sha256:" + sha256(raw.encode()).hexdigest(),
+                                                "sizeBytes": len(raw.encode())}})
+    obligations.add(env.root, REVIEW_RECOVERY_SET, calls["review"], {"task_id": "review"})
+    with usage_store.hold(env.root) as txn:
+        txn.set_meta("expired_models_indexed", None)  # Keep the pre-existing per-attempt entries.
+        original, = txn.conn.execute("SELECT extra FROM attempts WHERE attempt_id=?", (damaged,)).fetchone()
+        extra = '{"private-custody-marker":'
+        txn.conn.execute("UPDATE attempts SET extra=? WHERE attempt_id=?", (extra, damaged))
+        before = dict(txn.conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (damaged,)).fetchone())
+    assert usage_store.migrate_from_journal(env.root, initialize_journal=True)["expired_models"] == "partial"
+    with usage_store.read(env.root) as txn:
+        assert txn.expired_model_ids() == expected
+        captured = txn.attempt_rows("attempt_id = ?", (damaged,))
+    with pytest.raises(json.JSONDecodeError):
+        usage_store.decode_attempts(captured)  # Ordinary readers must still refuse unreadable rows.
+
+    reconcile_abandoned_usage(env.root)
+    with usage_store.hold(env.root) as txn:
+        assert txn.expired_model_ids() == {damaged} and not txn.meta("expired_models_indexed")
+        assert txn.attempt(healthy)["cost_usd"] == 0.4
+        assert dict(txn.conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (damaged,)).fetchone()) == before
+    with store.open_store(env.root, write=False) as txn:
+        assert (calls["review"] in obligations.members_in(txn, REVIEW_RECOVERY_SET)) == (damaged_task == "review")
+    diagnostic = (env.root / "logs/supervisor.jsonl").read_text(encoding="utf-8")
+    assert "private-custody-marker" not in diagnostic + caplog.text
+    assert any(event.get("reasons", {}).get(damaged) == "usage_attempt_unreadable"
+               for line in diagnostic.splitlines() if (event := json.loads(line)).get("type") == "duty_unresolved"), diagnostic
+
+    with usage_store.hold(env.root) as txn:
+        txn.conn.execute("UPDATE attempts SET extra=? WHERE attempt_id=?", (original, damaged))
+    reconcile_abandoned_usage(env.root)
+    with usage_store.read(env.root) as txn:
+        assert not txn.expired_model_ids()
+        assert txn.attempt(damaged)["cost_usd"] == 0.4
+    with store.open_store(env.root, write=False) as txn:
+        assert calls["review"] not in obligations.members_in(txn, REVIEW_RECOVERY_SET)
+
+
+def test_unreadable_working_index_row_does_not_stop_other_terminal_attempts(env, caplog):
+    from ouroboros import terminal_cost_reconciliation as duty
+
+    _terminal(env)
+    damaged = usage.reserve_attempt(usage.AttemptRequest(model="test", provider="claudexor",
+        drive_root=env.root, task_id="other", root_task_id="other", reservation_usd=1))
+    usage.mark_dispatched(damaged)
+    healthy = _attempt(env, provider="claudexor")
+    _remote_receipt(env, healthy, "healthy")
+    with usage_store.hold(env.root) as txn:
+        extra = '{"private-custody-marker":'
+        txn.conn.execute("UPDATE attempts SET extra=? WHERE attempt_id=?", (extra, damaged.attempt_id))
+        before = dict(txn.conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (damaged.attempt_id,)).fetchone())
+    # The last lookup can refer to a row that has since become unreadable.
+    with duty._UNRESOLVED_LOCK:
+        duty._subject_state(env.root.resolve(), duty.ATTEMPTS)["after_lookup"] = damaged.attempt_id
+    reconcile_abandoned_usage(env.root)
+    with usage_store.read(env.root) as txn:
+        assert txn.attempt(healthy.attempt_id)["cost_usd"] == 0.4
+        assert dict(txn.conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (damaged.attempt_id,)).fetchone()) == before
+    diagnostic = (env.root / "logs/supervisor.jsonl").read_text(encoding="utf-8")
+    assert "private-custody-marker" not in diagnostic + caplog.text
+    assert damaged.attempt_id in diagnostic and "usage_attempt_unreadable" in diagnostic
+
+
 def test_index_does_not_hide_column_errors(env, monkeypatch):
     from ouroboros._usage_open_sets import seed_interruptions
 
@@ -1019,6 +1105,8 @@ def test_index_does_not_hide_column_errors(env, monkeypatch):
         monkeypatch.setattr(usage_store, "_apply_columns", broken_columns)
         with pytest.raises(ValueError, match="column conversion"):
             seed_interruptions(txn, None)
+        with pytest.raises(ValueError, match="column conversion"):
+            usage_store.decode_attempts(txn.attempt_rows(), unreadable=set())
 
 
 def test_vision_interruption_evidence_updates_the_expired_index(env):

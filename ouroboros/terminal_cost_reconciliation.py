@@ -488,9 +488,11 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
         expired = txn.expired_model_ids()
         addressed = review_debts.keys() | video_debts.keys() | expired
         captured_debts = _addressed_attempts(txn, addressed) if addressed else None
-    rows = usage_store.decode_attempts(captured)
+    unreadable = set()
+    rows = usage_store.decode_attempts(captured, unreadable=unreadable)
     done_reviews, video_selected, done_videos = set(), set(), set()
-    for row in usage_store.decode_attempts(captured_debts) if captured_debts is not None else ():
+    for row in (usage_store.decode_attempts(captured_debts, unreadable=unreadable)
+                if captured_debts is not None else ()):
         attempt_id = row["attempt_id"]
         if attempt_id in expired and (expired_model_call(row) or host_refused_create(row, attempt_id)):
             rows.append(row)
@@ -504,7 +506,8 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                 and row.get("state") in {"settled", "released"} and _video_order(row)):
             video_selected.add(attempt_id)
             rows.append(row)  # active rows are already selected by the working index
-    reads, eligible, observations, faults = TaskOwnershipRead(root), {}, {}, {}
+    reads, eligible, faults = TaskOwnershipRead(root), {}, {}
+    observations = dict.fromkeys(unreadable, "usage_attempt_unreadable")
     # A task proven absent or not settled yet cannot be eligible: one statement, not 3-4 reads per task per pass.
     ids, facts = _present_facts(root, {str(row.get("task_id") or "") for row in rows})
     if facts is not None:
@@ -520,6 +523,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
     if after in unproven:
         offset = next(i for i, row in enumerate(rows, 1) if row["attempt_id"] == after)
         rows = rows[offset:] + rows[:offset]
+    unproven.update(unreadable)
     lookups = 0
     probes_complete = True
     gateway, unavailable, blocked_keys = None, set(), set()  # engine_key(None) is the owned engine

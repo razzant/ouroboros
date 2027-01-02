@@ -186,9 +186,9 @@ def _encode(row: Dict[str, Any]) -> Dict[str, Any]:
     return columns
 
 
-def decode_attempts(captured: Captured) -> List[Dict[str, Any]]:
-    """``Txn.attempts``' rows from ``Txn.attempt_rows``, decoded after the read closed, in write order (``seq``)."""
-    return [_decode(record) for record in captured.rows(key=lambda record: record["seq"])]
+def decode_attempts(captured: Captured, *, unreadable: set[str] | None = None) -> List[Dict[str, Any]]:
+    """Decode captured rows in write order after the read closed; recovery may collect unreadable row ids."""
+    return _open_sets.decode_selected(captured, _decode, unreadable=unreadable)
 
 
 def _decode(record: Any) -> Dict[str, Any]:
