@@ -611,7 +611,7 @@ def _last_recorded_round(usage: dict) -> Optional[int]:
 
 def _acting_binding(ctx: Any, model: str, *, use_local: Optional[bool] = None, reconcile: bool = True) -> tuple:
     from ouroboros.compatible_profiles import live_slot_unusable, standing_carried_pin
-    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, task_model_binding, task_model_role
+    from ouroboros.llm_attempt import ConnectionUnavailable; from ouroboros.model_slots import kept_route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait; from ouroboros.route_choice import live_route_scope
     overrides = getattr(current_model_wait(), "overrides", None)
     local = bool(getattr(ctx, "active_use_local", False)) if use_local is None else use_local
