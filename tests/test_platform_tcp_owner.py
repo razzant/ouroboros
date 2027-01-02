@@ -179,8 +179,8 @@ def test_new_windows_modules_call_only_declared_win32_signatures() -> None:
 
     root = pathlib.Path(tcp.__file__).parent
     declared = set(re.findall(r'"([A-Z][A-Za-z0-9]+)", ctypes\.', (root / "platform_win32_abi.py").read_text("utf-8")))
-    assert {"GetNamedSecurityInfoW", "GetSecurityInfo", "OpenProcessToken", "GetTokenInformation",
-            "GetExtendedTcpTable", "GetCurrentProcess", "CloseHandle", "LocalFree"} <= declared
+    assert {"GetNamedSecurityInfoW", "GetSecurityInfo", "GetKernelObjectSecurity", "OpenProcessToken",
+            "GetTokenInformation", "GetExtendedTcpTable", "GetCurrentProcess", "CloseHandle", "LocalFree"} <= declared
     new_modules = ("platform_tcp_owner.py", "peer_win_ssh.py", "peer_win_endpoint.py", "peer_door.py")
     for name in (*new_modules, "platform_layer.py", "platform_process_target.py"):
         source = (root / name).read_text("utf-8")
@@ -278,6 +278,70 @@ def test_owner_only_directory_refuses_links_and_foreign_owners(tmp_path: pathlib
 def test_private_dacl_admits_only_this_account(dacl, account: set, problem: str) -> None:
     found = tcp.private_dacl_problem(dacl, account)
     assert (problem in found) if problem else found == ""
+
+
+def _security_header(owner=20, dacl=0, control=0x8004):
+    return struct.pack("<BBHIIII", 1, 0, control, owner, 0, 0, dacl)
+
+
+def test_stored_security_keeps_the_full_sid_and_acl_in_either_order():
+    acl = bytearray(_acl((1, WRITE, EVERYONE), (0, FULL, USER)))
+    acl[9] = 0x10  # INHERITED_ACE
+    acl.extend(b"tail")  # unused space belongs to AclSize
+    struct.pack_into("<H", acl, 2, len(acl))
+    raw = _security_header(owner=20 + len(acl), dacl=20) + bytes(acl) + USER
+    assert tcp._stored_owner_dacl(raw) == (USER, bytes(acl))
+    assert tcp._stored_owner_dacl(_security_header() + USER) == (USER, None)
+    assert tcp._stored_owner_dacl(_security_header(dacl=20 + len(USER)) + USER + _acl()) == (USER, _acl())
+
+
+def test_stored_security_rejects_missing_overlapping_or_truncated_fields():
+    prefix = _security_header(dacl=20 + len(USER)) + USER
+    # The second ACE starts at byte 29, even though both SIDs and the list fit.
+    ace = _acl((0, FULL, OWNER_RIGHTS))[8:]
+    first = struct.pack("<BBH", 0, 0, 21) + ace[4:] + b"\0"
+    misaligned = struct.pack("<BBHHH", 2, 0, 52, 2, 0) + first + ace + b"\0" * 3
+    for raw in (
+        prefix + misaligned,
+        prefix[:19], _security_header(control=4) + USER, _security_header(control=0x8000) + USER,
+        _security_header(owner=0) + USER, _security_header() + USER[:-1],
+        _security_header(dacl=24) + USER[:4] + _acl() + USER[12:],
+        prefix + _acl()[:-1], prefix + _acl((0, FULL, USER))[:-1],
+        prefix + struct.pack("<BBHHH", 2, 0, 8, 1, 0),  # no room for the announced ACE
+    ):
+        with pytest.raises(OSError):
+            tcp._stored_owner_dacl(raw)
+
+
+@_WINDOWS
+def test_stored_security_requires_a_successful_bounded_read(tmp_path, monkeypatch):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    from ouroboros import platform_win32_abi
+
+    query = platform_win32_abi._advapi32.GetKernelObjectSecurity
+    assert query.restype is wintypes.BOOL
+    assert tuple(query.argtypes) == (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                    ctypes.POINTER(wintypes.DWORD))
+    data = _security_header() + USER
+    calls = []
+
+    def reply(handle, requested, buffer, capacity, used):
+        calls.append((handle, requested))
+        buffer[:len(data)] = data
+        used._obj.value = length
+        return success
+
+    _stand_in(monkeypatch, "_advapi32", GetKernelObjectSecurity=reply)
+    with (tmp_path / "file").open("w+b") as file:
+        for success, length in ((False, len(data)), (True, 0), (True, len(data) - 1), (True, 1 << 20)):
+            with pytest.raises(OSError):
+                tcp.windows_stored_file_security(file.fileno())
+        success, length = True, len(data)
+        assert tcp.windows_stored_file_security(file.fileno()) == (USER, None)
+        assert calls == [(msvcrt.get_osfhandle(file.fileno()), 0x5)] * 5
 
 
 def test_private_handle_check_refuses_foreign_owners_dacls_and_unreadable_security(

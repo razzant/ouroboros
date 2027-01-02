@@ -339,14 +339,19 @@ def _sid_bytes(psid: Any) -> bytes:
     return ctypes.string_at(psid, 8 + 4 * ctypes.string_at(psid, 2)[1])
 
 
+def _security_dlls() -> tuple[Any, Any]:
+    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
+
+    return _advapi32, _kernel32
+
+
 def _current_account_sids() -> set[bytes]:
     """This token's user SID and default-owner SID (an elevated token's objects); raise ``OSError`` when either is
     unread: a partial set would make our own object a foreign one."""
     import ctypes
     import ctypes.wintypes
 
-    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
-
+    _advapi32, _kernel32 = _security_dlls()
     token, sids = ctypes.wintypes.HANDLE(), set()
     if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
         raise OSError("this process token could not be opened")
@@ -370,8 +375,7 @@ def _owner_is_current_account(path: pathlib.Path) -> bool:
     ``OSError`` when the owner cannot be read."""
     import ctypes
 
-    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
-
+    _advapi32, _kernel32 = _security_dlls()
     owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
     if rc := _advapi32.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(owner), None, None, None,
                                              ctypes.byref(descriptor)):  # an owner not read is no foreign owner
@@ -393,7 +397,7 @@ def dacl_entries(acl: bytes) -> list[tuple[int, int, bytes]] | None:
         return None
     entries, offset = [], 8
     for _ in range(struct.unpack_from("<H", acl, 4)[0]):  # ACL header: revision, pad, size, entry count, pad
-        if offset + 8 > len(acl):
+        if offset % 4 or offset + 8 > len(acl):  # each ACE starts on a DWORD boundary
             return None
         kind, size, mask = struct.unpack_from("<BxHI", acl, offset)  # ACE header: type, flags, size; then the mask
         if size < 16 or offset + size > len(acl):
@@ -425,12 +429,15 @@ def private_dacl_problem(acl: bytes | None, account: Iterable[bytes]) -> str:
 
 
 def _handle_security(fd: int) -> tuple[bytes, bytes | None]:
-    """(owner SID, raw DACL or ``None`` when null) of the file that the open descriptor ``fd`` holds."""
+    """Owner SID and DACL (None when null) for access checks on the open file.
+
+    GetSecurityInfo's view of inherited entries can change with the parent directory.
+    For bytewise comparisons across renames use ``windows_stored_file_security``.
+    """
     import ctypes
     import msvcrt
 
-    from ouroboros.platform_layer import _advapi32, _kernel32  # declared in platform_win32_abi; absent off Windows
-
+    _advapi32, _kernel32 = _security_dlls()
     owner, dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     rc = _advapi32.GetSecurityInfo(msvcrt.get_osfhandle(fd), 1, 0x1 | 0x4, ctypes.byref(owner), None,
                                    ctypes.byref(dacl), None, ctypes.byref(descriptor))  # file: OWNER | DACL
@@ -443,6 +450,61 @@ def _handle_security(fd: int) -> tuple[bytes, bytes | None]:
         return _sid_bytes(owner), (ctypes.string_at(dacl, size) if dacl.value else None)
     finally:
         _kernel32.LocalFree(descriptor)
+
+
+_RELATIVE_SD = struct.Struct("<BxHI8xI")  # revision, control, owner and DACL offsets (skip group and SACL)
+_SID_MAX_SUB_AUTHORITIES = 15
+
+
+def _stored_owner_dacl(raw: bytes) -> tuple[bytes, bytes | None]:
+    """Extract both fields from a self-relative SECURITY_DESCRIPTOR within the kernel's returned byte count."""
+    if len(raw) < _RELATIVE_SD.size:
+        raise OSError("short file security descriptor")
+    revision, control, owner, dacl = _RELATIVE_SD.unpack_from(raw)
+    if revision != 1 or control & 0x8004 != 0x8004:  # SE_SELF_RELATIVE | SE_DACL_PRESENT
+        raise OSError("incomplete file security descriptor")
+
+    def has_header(offset: int) -> bool:
+        return offset % 4 == 0 and _RELATIVE_SD.size <= offset <= len(raw) - 8  # SID and ACL headers
+
+    if not has_header(owner) or raw[owner] != 1 or raw[owner + 1] > _SID_MAX_SUB_AUTHORITIES:
+        raise OSError("invalid file owner SID")
+    end = owner + 8 + 4 * raw[owner + 1]
+    if end > len(raw):
+        raise OSError("short file owner SID")
+    sid = raw[owner:end]
+    if not dacl:
+        return sid, None  # explicitly null, unlike an ACL with zero entries
+    if not has_header(dacl) or not 2 <= raw[dacl] <= 4:
+        raise OSError("invalid file DACL header")
+    size = struct.unpack_from("<H", raw, dacl + 2)[0]
+    if size % 4 or dacl + size > len(raw) or (owner < dacl + size and dacl < end):
+        raise OSError("invalid file DACL extent")
+    acl = raw[dacl:dacl + size]
+    if dacl_entries(acl) is None:
+        raise OSError("malformed file DACL")
+    return sid, acl  # all AclSize bytes, including ACE flags, order and unused space
+
+
+def windows_stored_file_security(fd: int) -> tuple[bytes, bytes | None]:
+    """The open file's stored owner SID and DACL for inventory. Raise OSError if either is unconfirmed."""
+    def read() -> tuple[bytes, bytes | None]:
+        import ctypes
+        import ctypes.wintypes
+        import msvcrt
+
+        _advapi32, _ = _security_dlls()
+        # One OWNER | DACL query fits the header, the largest SID and a WORD-sized ACL.
+        buf = ctypes.create_string_buffer(_RELATIVE_SD.size + 8 + 4 * _SID_MAX_SUB_AUTHORITIES + (1 << 16))
+        used = ctypes.wintypes.DWORD()
+        handle = msvcrt.get_osfhandle(fd)
+        if not _advapi32.GetKernelObjectSecurity(handle, 0x1 | 0x4, buf, len(buf), ctypes.byref(used)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not 0 < used.value <= len(buf):
+            raise OSError("invalid file security descriptor length")
+        return _stored_owner_dacl(buf[:used.value])
+
+    return _fail_closed("the stored security of the open file could not be read", read)
 
 
 def verify_windows_private_handle(fd: int) -> None:

@@ -16,8 +16,10 @@ from supervisor import queue_publication as publisher
 from supervisor import queue_transfer as transfer
 from tests._queue_transfer import (
     ALIVE,
+    AWAIT_UPDATES,
     DISPATCH,
     INTENT,
+    RETURN_WAIT,
     SNAP,
     _files,
     _land,
@@ -25,11 +27,11 @@ from tests._queue_transfer import (
     _receipt,
     _results,
     _verified_return,
+    _wait_reader,
     _write,
 )
 from tests._queue_transfer import hot as hot
 from tests._queue_transfer import partial as partial
-from tests._queue_transfer import AWAIT_UPDATES, RETURN_WAIT, _wait_reader
 from tests._queue_transfer import profile as profile
 from tests._queue_transfer import readers as readers
 from tests._queue_transfer import root as root
@@ -329,8 +331,15 @@ def test_an_unproven_reverse_move_preserves_both_sides(profile, change):
         (state / "switch_intent.json").unlink()
     elif change == "mode":
         if os.name == "nt":
-            pytest.skip("POSIX file mode")
-        (packet / SNAP).chmod(0o600)
+            from ouroboros.platform_layer import restrict_to_owner
+
+            original = queue_transfer_codec._read(packet / SNAP)[1]
+            restrict_to_owner(str(packet / SNAP))
+            changed = queue_transfer_codec._read(packet / SNAP)[1]
+            assert changed["dacl"] != original["dacl"]
+            assert changed == {**original, "dacl": changed["dacl"]}
+        else:
+            (packet / SNAP).chmod(0o600)
     elif change == "unrecognized":
         (packet / "unknown").write_bytes(b"preserve")
     else:
@@ -343,6 +352,8 @@ def test_an_unproven_reverse_move_preserves_both_sides(profile, change):
     with pytest.raises((ValueError, OSError)):
         transfer.isolate(profile, intent=intent)
     assert _files(profile) == before
+    if change == "mode" and os.name == "nt":
+        assert queue_transfer_codec._read(packet / SNAP)[1] == changed
 
 
 def test_only_exact_receipt_opens_the_packet_and_new_queue_stays_separate(root):
